@@ -339,6 +339,9 @@ struct NicotineView: View {
                     }
                     Text("Waiting in DFU at every power-up means the HomePod never has to be turned over: plug it in and click Boot Nicotine. It can't start audioOS by itself until you switch that off again or restore it.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    // Item 15 (docs/settings-area-atomicity.md): the write is not atomic.
+                    Text("Flipping this rewrites the boot loader (LLB); don't cut power for the half-second it takes. The app keeps a copy of the LLB it replaces.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Text(state.checkingPod ? "Looking for a pod at \(NicotinePod.usbAddress)…"

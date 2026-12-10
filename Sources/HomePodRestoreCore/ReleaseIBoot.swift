@@ -15,6 +15,9 @@ import FoundationNetworking
 // the one SSHRD_Script/diags_boot.sh already proves on this board:
 //
 //   download iBSS.im4p / iBEC.im4p  (audioOS 16.4 OTA, HTTP range reads)
+//   → check against BuildManifest   (SHA-1 per object: a patched iBSS looks
+//                                    exactly like a stock one, and this is the
+//                                    only thing that tells them apart)
 //   → gaster pwn ; gaster decrypt   (checkm8 AES on the pod → raw iBoot)
 //   → hBootPatcher -airs            (sig-check, IORVBAR, AES)
 //   → IBootFlipCheck (iBEC only)    (the upside-down check: four bytes)
@@ -122,6 +125,7 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
         case toolMissing(String)
         case otaNotFound
         case bootLoaderPathsNotFound
+        case noManifestDigests
         case cancelledByUser
         case step(String, lastLines: String)
 
@@ -133,6 +137,8 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
                 return "Couldn't find Apple's audioOS 16.4 (build \(ReleaseIBootBuilder.otaBuild)) download. Check your internet connection and try again."
             case .bootLoaderPathsNotFound:
                 return "Couldn't find iBSS/iBEC inside Apple's update. The build layout may have changed."
+            case .noManifestDigests:
+                return "Apple's update doesn't list digests for its boot loaders, so they can't be checked — and nothing unchecked is sent to a HomePod."
             case .cancelledByUser:
                 return "Building the release boot loaders was stopped."
             case .step(let what, let last):
@@ -202,6 +208,13 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
         let im4m = tools.im4m
 
         // 2–4. Decrypt (gaster), patch (hBootPatcher), wrap (img4) — one checkm8.
+        // Both loaders are staged inside .work and moved into place only once
+        // BOTH are built. iBSS and iBEC must always be a matched pair from the
+        // same build: a run that failed after the first one would otherwise
+        // leave a new iBSS beside an older iBEC, and `isPrepared` would call
+        // that pair ready. See nicotine/docs/ENTRY-ABI.md ("never mix stages").
+        let stagedBSS = work.appendingPathComponent("iBSS.img4")
+        let stagedBEC = work.appendingPathComponent("iBEC.img4")
         try await UnlockCoordinator.shared.run {
             try self.checkCancelled()
             stage(.decrypting, nil)
@@ -212,7 +225,7 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
                 try self.checkCancelled()
                 let dec = work.appendingPathComponent("\(tag).dec")
                 let patched = work.appendingPathComponent("\(tag).patched")
-                let out = tag == "ibss" ? self.iBSS : self.iBEC
+                let out = tag == "ibss" ? stagedBSS : stagedBEC
 
                 stage(.decrypting, nil)
                 try await self.runTool(self.tools.gaster, ["decrypt", enc.path, dec.path],
@@ -221,7 +234,6 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
                 try await self.runTool(self.tools.hBootPatcher, ["-airs", dec.path, patched.path],
                                        what: "Patching \(tag) (hBootPatcher)", onLog: onLog)
                 stage(.wrapping, nil)
-                try? FileManager.default.removeItem(at: out)
                 onLog("Signing \(tag)")
                 var rawPayload = try Data(contentsOf: patched)
                 if tag == "ibec" {
@@ -231,8 +243,19 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
                     onLog(IBootFlipCheck.describe(IBootFlipCheck.remove(from: &rawPayload)))
                 }
                 let ticket = try Data(contentsOf: im4m)
-                try IMG4Wrap.wrap(payload: rawPayload, fourcc: tag, im4m: ticket).write(to: out)
+                try IMG4Wrap.wrap(payload: rawPayload, fourcc: tag, im4m: ticket).write(to: out, options: .atomic)
             }
+        }
+
+        // 5. Install the two together. Until both are in place the previous
+        //    (matched) pair, if there was one, is left exactly as it was.
+        for staged in [stagedBSS, stagedBEC] where !fm.fileExists(atPath: staged.path) {
+            throw Failure.step("Building the release boot loaders",
+                               lastLines: "\(staged.lastPathComponent) wasn't produced.")
+        }
+        for (staged, final) in [(stagedBSS, iBSS), (stagedBEC, iBEC)] {
+            try? fm.removeItem(at: final)
+            try fm.moveItem(at: staged, to: final)
         }
 
         guard isPrepared else { throw Failure.step("Building the release boot loaders", lastLines: "The two files weren't produced.") }
@@ -278,10 +301,24 @@ public final class ReleaseIBootBuilder: @unchecked Sendable {
         }
         let outBSS = work.appendingPathComponent("iBSS.im4p")
         let outBEC = work.appendingPathComponent("iBEC.im4p")
+        // Apple's own manifest says what each object's SHA-1 has to be (over
+        // the complete IM4P, tag and length included). Two "stock" IPSWs we
+        // used in November 2026 turned out to carry ra1nsn0w-patched boot
+        // loaders, and a conclusion was built on them before anyone noticed.
+        // A mismatch stops the build here — it is never a warning.
+        guard let identity = try? BuildManifestReader.homePodIdentity(manifest),
+              identity.object("iBSS")?.digest != nil, identity.object("iBEC")?.digest != nil else {
+            throw Failure.noManifestDigests
+        }
+        let source = "Apple's audioOS download (build \(Self.otaBuild))"
         progress(nil)
-        try await (ZipDirectory.contents(of: bssEntry, in: src)).write(to: outBSS, options: .atomic)
+        let bssBytes = try await ZipDirectory.contents(of: bssEntry, in: src)
+        try FirmwareVerifier.require(bytes: bssBytes, key: "iBSS", in: identity, source: source)
+        try bssBytes.write(to: outBSS, options: .atomic)
         progress(0.5)
-        try await (ZipDirectory.contents(of: becEntry, in: src)).write(to: outBEC, options: .atomic)
+        let becBytes = try await ZipDirectory.contents(of: becEntry, in: src)
+        try FirmwareVerifier.require(bytes: becBytes, key: "iBEC", in: identity, source: source)
+        try becBytes.write(to: outBEC, options: .atomic)
         progress(1)
         return (outBSS, outBEC)
     }

@@ -26,6 +26,15 @@ public enum AppPaths {
         return folder(in: base)
     }
     public static var firmware: URL { support.appendingPathComponent("Firmware", isDirectory: true) }
+    /// Apple's signing tickets, one folder per pod, with the cached build
+    /// manifests and the ledger beside them (TicketVault / TicketBank).
+    /// A ticket is an Apple-signed blob tied to one pod's ECID: it belongs to
+    /// this Mac and never goes into a repository or a support report.
+    public static var tickets: URL { support.appendingPathComponent("Tickets", isDirectory: true) }
+    /// Raw boot-chain dumps (asp_fw / asp_llb / paniclog), one folder per pod,
+    /// written by "Back up boot chain". Like the tickets: private to this Mac —
+    /// the firmware dump carries the pod's own signing ticket.
+    public static var bootChain: URL { support.appendingPathComponent("BootChain", isDirectory: true) }
     /// Shared idevicerestore cache (-C). The unpacked root filesystem lives
     /// here once so several HomePods can restore from it at the same time.
     public static var restoreCache: URL { support.appendingPathComponent("RestoreCache", isDirectory: true) }
@@ -37,7 +46,7 @@ public enum AppPaths {
     }
 
     public static func ensure() {
-        for d in [support, firmware, restoreCache, buildWork, logs] {
+        for d in [support, firmware, restoreCache, buildWork, logs, tickets, bootChain] {
             try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
     }
@@ -107,6 +116,50 @@ public enum IPSWInspector {
     }
 }
 
+extension IPSWInspector {
+    /// The manifest keys for the objects a restore signs and installs. The
+    /// first four are the ones digest pinning bites on (BootSetConsistency).
+    public static let bootObjectKeys = [
+        "LLB", "iBoot", "iBSS", "iBEC",
+        "DeviceTree", "RestoreDeviceTree",
+        "KernelCache", "RestoreKernelCache",
+        "SEP", "RestoreSEP",
+    ]
+
+    /// An entry bigger than this isn't unpacked just to read three strings out
+    /// of its header. The HomePod's kernelcache is about 20 MB unpacked.
+    static let bootObjectSizeLimit: UInt64 = 48 * 1024 * 1024
+
+    /// The boot objects inside an .ipsw, read out of its BuildManifest and
+    /// their own IM4P headers, for `BootSetConsistency`.
+    ///
+    /// Objects inside an .ipsw are unsigned (idevicerestore personalises them
+    /// at restore time with ONE ticket), so this can only report their
+    /// component versions — which is exactly what catches an .ipsw assembled
+    /// by hand out of two builds.
+    public static func bootObjects(in url: URL) async throws -> [BootObject] {
+        let src = LocalFileSource(url: url)
+        let dir = try await ZipDirectory.read(from: src)
+        guard let bm = dir.entry(named: "BuildManifest.plist")
+                ?? dir.entries.first(where: { $0.name.hasSuffix("BuildManifest.plist") }) else {
+            throw Failure.noManifest
+        }
+        let prefix = String(bm.name.dropLast("BuildManifest.plist".count))
+        let data = try await ZipDirectory.contents(of: bm, in: src)
+        let identity = try BuildManifestReader.homePodIdentity(data)
+        var out: [BootObject] = []
+        for key in bootObjectKeys {
+            guard let path = identity.object(key)?.path,
+                  let entry = dir.entry(named: prefix + path) ?? dir.entry(named: path),
+                  entry.uncompressedSize <= bootObjectSizeLimit,
+                  let bytes = try? await ZipDirectory.contents(of: entry, in: src),
+                  let object = BootObjectReader.object(named: key, from: bytes) else { continue }
+            out.append(object)
+        }
+        return out
+    }
+}
+
 /// A firmware file the user can restore with.
 public struct FirmwareItem: Codable, Identifiable, Hashable, Sendable {
     public enum Origin: String, Codable, Sendable { case prebuilt, built, imported }
@@ -148,7 +201,14 @@ public final class FirmwareLibrary: @unchecked Sendable {
     @discardableResult
     public func add(_ url: URL, origin: FirmwareItem.Origin) async throws -> FirmwareItem {
         let info = try await IPSWInspector.inspect(url)
-        guard info.isHomePod else { throw IPSWInspector.Failure.notHomePod(info.supportedProductTypes) }
+        guard info.isHomePod else {
+            // Name the device when we can (the 13.4.8 donor is the usual mistake):
+            // "This is Apple TV HD (AppleTV5,3, j42dap) 13.4.8 (17M61) firmware, not HomePod firmware."
+            if let manifest = try? await BuildSteps.manifest(inZip: url) {
+                try DonorGuard.requireHomePodFirmware(manifest: manifest)
+            }
+            throw IPSWInspector.Failure.notHomePod(info.supportedProductTypes)
+        }
         let item = FirmwareItem(path: url.path, info: info, origin: origin, addedAt: Date())
         insert(item)
         return item

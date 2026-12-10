@@ -113,4 +113,53 @@ public struct PanicLogReport: Equatable, Sendable {
         if flags & 0x100 != 0 { out.append("A coprocessor asked for the panic.") }
         return out
     }
+
+    // MARK: - Reading the region from the ramdisk (R46.5 / R57.3)
+
+    /// What a read of the panic-log region actually told us.
+    ///
+    /// The three states are deliberately kept apart. R46.5: a `dd` of
+    /// `/dev/disk4` that returns 0 bytes is a FAILED READ — the first draft of
+    /// the bench check reported exactly that as "blank, good baseline". R57.3:
+    /// across 236 bench jobs the region was read 8 times and was empty every
+    /// time, including one full 1 MiB all-zero pull, so "nothing recorded" is
+    /// the normal state and must not be dressed up as proof of health either.
+    public enum ReadResult: Sendable, Equatable {
+        /// The pod returned no bytes. Says nothing about whether a panic exists.
+        case readFailed(String)
+        /// Bytes came back and the region is all 0x00 / 0xFF: no panic saved.
+        case nothingRecorded
+        /// Bytes came back with content that is not a panic record we recognise.
+        case unrecognised(byteCount: Int)
+        /// A panic record was decoded.
+        case report(PanicLogReport)
+
+        /// One line for the UI.
+        public var summary: String {
+            switch self {
+            case .readFailed(let why): return "Panic log: read failed — \(why)"
+            case .nothingRecorded: return "Panic log: nothing recorded. \(PanicLogReport.nothingRecordedNote)"
+            case .unrecognised(let n): return "Panic log: \(n) bytes of content that is not a panic record we recognise. Save it and have a look."
+            case .report(let r): return "Panic log: this pod has panicked — \(r.headline)"
+            }
+        }
+    }
+
+    /// The caveat that goes with `.nothingRecorded` (R57.3).
+    public static let nothingRecordedNote = "That is the expected state: across 236 bench jobs this region has never been seen non-empty, so an empty region is not evidence of health, only of no saved panic."
+
+    /// Classify a read of the panic-log region. `nil` or 0 bytes is a failed
+    /// read, never "blank" (R46.5); all-zero / all-0xFF is nothing recorded;
+    /// anything else is decoded.
+    public static func classify(_ data: Data?) -> ReadResult {
+        guard let data, !data.isEmpty else {
+            return .readFailed("the pod returned no bytes — this is a failed read, not an empty log")
+        }
+        if isBlank(data) { return .nothingRecorded }
+        if let report = decode(data) { return .report(report) }
+        return .unrecognised(byteCount: data.count)
+    }
 }
+
+/// Top-level alias so call sites can write `PanicLogReadResult` as the brief names it.
+public typealias PanicLogReadResult = PanicLogReport.ReadResult

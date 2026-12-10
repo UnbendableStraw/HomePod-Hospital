@@ -1,0 +1,832 @@
+{
+ "generator": "gen_context.py",
+ "schema": 1,
+ "captures": {
+  "job602normalbootscreenlog.0": 23,
+  "job602dfuscreenlog.0": 50
+ },
+ "annotations": {
+  "0089994699affdef:138": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "00e62f453327738a:264": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "00ea0f64a4253252:981": {
+   "occurrences": 5,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "012fee2c9d9c358a:131": {
+   "occurrences": 4,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 4
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 4
+   }
+  },
+  "01766514c6672593:248": {
+   "occurrences": 4,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 4
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 4
+   }
+  },
+  "01766514c6672593:252": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "======== End of iBootStage1 serial output. ========",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <<PTR>>: bdev <<PTR>> type ibot offset <hex> len <hex>",
+    "support": 2
+   }
+  },
+  "01766514c6672593:348": {
+   "occurrences": 3,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)",
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "01766514c6672593:352": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "01766514c6672593:591": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "1766514c6672593:348",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "e2846af5eb52553:237",
+    "support": 2
+   }
+  },
+  "01766514c6672593:594": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "019e9cf362ef77c2:210": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "e2846af5eb52553:400",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "2b61073566fcb68:136",
+    "support": 2
+   }
+  },
+  "01d48c592ce4f38c:3237": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "02b61073566fcb68:136": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "19e9cf362ef77c2:210",
+    "support": 2
+   }
+  },
+  "0337a834f05a86eb:373": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_after_tag": {
+    "text": "5fb389c880ed083:1669",
+    "support": 2
+   }
+  },
+  "03974bfd3d441da3:1045": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03974bfd3d441da3:1458": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03974bfd3d441da3:1525": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03974bfd3d441da3:1667": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03974bfd3d441da3:478": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03974bfd3d441da3:540": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03b51ad5ff75856c:293": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03b51ad5ff75856c:305": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "1766514c6672593:248",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "1766514c6672593:248",
+    "support": 2
+   }
+  },
+  "03bdace14b1a9a68:1355": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03bdace14b1a9a68:1748": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03bdace14b1a9a68:636": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03bdace14b1a9a68:678": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "03f29a2871f24e38:176": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "12fee2c9d9c358a:131",
+    "support": 2
+   }
+  },
+  "05fb389c880ed083:1669": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_before_tag": {
+    "text": "337a834f05a86eb:373",
+    "support": 2
+   }
+  },
+  "06476b5993bf0843:102": {
+   "occurrences": 3,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)",
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "078faf5021313e82:68": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "078faf5021313e82:79": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "07ab90c923dae682:1213": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "07ab90c923dae682:1281": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "07ab90c923dae682:150": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "07ab90c923dae682:316": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "image <ptr>: bdev <ptr> type dtre offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "power supply type batt",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "6476b5993bf0843:102",
+    "support": 2
+   }
+  },
+  "07ab90c923dae682:479": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "08d3ff3cd3759614:147": {
+   "occurrences": 4,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 4
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 4
+   }
+  },
+  "08d3ff3cd3759614:273": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "08d3ff3cd3759614:366": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "Delaying boot for 0 seconds. Hit enter to break into the command prompt...",
+    "support": 2
+   }
+  },
+  "08d3ff3cd3759614:378": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "Delaying boot for 0 seconds. Hit enter to break into the command prompt...",
+    "support": 2
+   }
+  },
+  "08d3ff3cd3759614:585": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "08d3ff3cd3759614:599": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0a60aa294185a059:313": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0a60aa294185a059:789": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0a60aa294185a059:792": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0dce7b01f6ef60a3:1043": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0dce7b01f6ef60a3:347": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0dce7b01f6ef60a3:389": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0e2846af5eb52553:237": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "1766514c6672593:591",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "e2846af5eb52553:238",
+    "support": 2
+   }
+  },
+  "0e2846af5eb52553:238": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "e2846af5eb52553:237",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "e2846af5eb52553:400",
+    "support": 2
+   }
+  },
+  "0e2846af5eb52553:400": {
+   "occurrences": 2,
+   "phases": [
+    "before the iBootStage2 banner (LLB / early iBoot)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0",
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "constructing idle task",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "image <ptr>: bdev <ptr> type ibot offset <hex> len <hex>",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "e2846af5eb52553:238",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "19e9cf362ef77c2:210",
+    "support": 2
+   }
+  },
+  "0e2846af5eb52553:73": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0e51893b627f0e6e:1228": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602normalbootscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "Delaying boot for 0 seconds. Hit enter to break into the command prompt...",
+    "support": 2
+   }
+  },
+  "0e51893b627f0e6e:1463": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "loaded device tree at <<PTR>> of size <hex>, from image at <<PTR>>",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "======== End of iBootStage2 serial output. ========",
+    "support": 2
+   }
+  },
+  "0e51893b627f0e6e:542": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0e51893b627f0e6e:546": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0ee37000f60f2e6c:128": {
+   "occurrences": 1,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT"
+  },
+  "0f37ba2dfc1c7716:120": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "loaded device tree at <<PTR>> of size <hex>, from image at <<PTR>>",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "======== End of iBootStage2 serial output. ========",
+    "support": 2
+   },
+   "always_after_tag": {
+    "text": "f6ce2cad806de9b:228",
+    "support": 2
+   }
+  },
+  "0f6ce2cad806de9b:228": {
+   "occurrences": 2,
+   "phases": [
+    "after the iBootStage2 banner (iBoot proper)"
+   ],
+   "captures": [
+    "job602dfuscreenlog.0"
+   ],
+   "evidence": "INFERRED FROM CONTEXT",
+   "always_preceded_by": {
+    "text": "loaded device tree at <<PTR>> of size <hex>, from image at <<PTR>>",
+    "support": 2
+   },
+   "always_followed_by": {
+    "text": "======== End of iBootStage2 serial output. ========",
+    "support": 2
+   },
+   "always_before_tag": {
+    "text": "f37ba2dfc1c7716:120",
+    "support": 2
+   }
+  }
+ }
+}

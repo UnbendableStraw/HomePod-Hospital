@@ -62,12 +62,24 @@ final class AppModel: ObservableObject {
     @Published private(set) var preparing: [String: Double] = [:]
     @Published private(set) var prepareError: String?
     @Published private(set) var signedStatus: [String: Bool] = [:]
+    /// What each firmware file turned out to be when it was checked against
+    /// the Digest list in its own BuildManifest.plist, by library item id.
+    /// See AppModelTickets.swift.
+    @Published var firmwareChecks: [String: FirmwareVerification] = [:]
+    @Published var checkingFirmware: Set<String> = []
+
+    // Signing tickets — the bank the app fills by itself (TicketVault in the core)
+    @Published var ticketBank: TicketVaultOverview?
+    /// What the ticket keeper has said in this run of the app.
+    @Published var ticketLog: [String] = []
 
     // Builder
     @Published private(set) var releases: [BuildableRelease] = []
     @Published private(set) var releasesError: String?
     @Published private(set) var loadingReleases = false
-    @Published private(set) var build: BuildState?
+    /// The running or last firmware build (makeipsw.sh via `startBuild`, or the
+    /// 13.4.8 recipe via `startBuild13` in AppModelBuild13.swift — both publish here).
+    @Published var build: BuildState?
 
     // SysCfg (experimental — read/restore per-unit config over the SSH ramdisk)
     @Published var syscfg: SysCfgUIState?
@@ -87,6 +99,20 @@ final class AppModel: ObservableObject {
     // Full diagnostics (hpdiag suite — NAND health, partitions, factory data, etc.)
     @Published var fullDiag: FullDiagUIState?
     var fullDiagTask: Task<Void, Never>?
+    // Boot-chain backup: asp_fw / asp_llb / paniclog dumps + the APTicket harvested
+    // from the installed iBoot (AppModelBootChain.swift, BootChainSheet.swift).
+    @Published var bootChain: BootChainUIState?
+    var bootChainTask: Task<Void, Never>?
+    // Installed-OS inspector (hpdiag-installed — NVRAM, boot snapshot, build identity; read-only)
+    @Published var installed: InstalledUIState?
+    var installedTask: Task<Void, Never>?
+    // Research-pod switches: boot-task renames + "let it update" (Advanced only,
+    // experimental). Logic in AppModelResearchPod.swift, UI in ResearchPodSection.swift.
+    @Published var researchPod: ResearchPodUIState?
+    var researchPodTask: Task<Void, Never>?
+    // Recovery-mode parking and hands-free exits (AppModelRecovery.swift)
+    @Published var recovery: RecoveryUIState?
+    var recoveryTask: Task<Void, Never>?
 
     // DIAGS shell over serial (UART) — a USB-to-serial adapter, independent of
     // the USB device list above. The logic lives in AppModelDiagsSerial.swift.
@@ -157,6 +183,8 @@ final class AppModel: ObservableObject {
     private var downloaders: [String: FileDownloader] = [:]
     private var prepareTasks: [String: Task<Void, Error>] = [:]
     private var builder: IPSWBuilder?
+    /// The 13.4.8 (makeipsw13) builder, driven from AppModelBuild13.swift.
+    var builder13: IPSWBuilder13?
     private var recentlyRestored: [UInt64: Date] = [:]
 
     struct BuildState {
@@ -195,6 +223,7 @@ final class AppModel: ObservableObject {
         Task { await refreshTools() }
         Task { await refreshManifest() }
         Task { await loadSigningStatus() }
+        Task { await refreshTicketBank() }
     }
 
     // MARK: - Derived
@@ -231,7 +260,14 @@ final class AppModel: ObservableObject {
         devices = new
         // Signing tickets for every pod that shows up, while Apple still gives them
         // out (TicketVault in the core). Background work; once per pod and run.
-        TicketKeeper.note(new) { [weak self] line in Task { @MainActor in self?.appendNicotineLog(line) } }
+        TicketKeeper.note(new) { [weak self] line in
+            Task { @MainActor in
+                guard let self else { return }
+                self.appendNicotineLog(line)
+                self.noteTicketLine(line)
+                await self.refreshTicketBank()
+            }
+        }
         // A finished card stays up (so its "unplug power, then USB…" steps stay
         // visible) until a *different* HomePod shows up on that port.
         for d in new {
@@ -264,7 +300,9 @@ final class AppModel: ObservableObject {
         // that one of our own boots is sending boot loaders to looks the same for a
         // moment, so this only speaks up when nothing of ours is running on it.
         if device.isBootLoaderDFU && jobs[device.locationID]?.isRunning != true && !nicotine.isBusy
-            && syscfg?.running != true && diag?.running != true && fullDiag?.running != true {
+            && syscfg?.running != true && diag?.running != true && fullDiag?.running != true
+            && bootChain?.running != true && installed?.running != true && researchPod?.running != true
+            && recovery?.running != true {
             return DFUInstructions.fromBootLoaderDFU
         }
         // A quick check only unlocks the chip, so any HomePod board will do. A
@@ -329,7 +367,13 @@ final class AppModel: ObservableObject {
         if snap.outcome == .succeeded {
             if snap.kind == .restore {
                 recentlyRestored[ecid] = Date()
-                notify(title: "HomePod restored", body: "Unplug power, then USB, remove the adapter, and set it up in the Home app.")
+                // R47.0 / R51.0: a 13.4.8 pod with network OTA'd itself to 24K157
+                // in 17 minutes, so for a 17M61 restore the "set it up" advice is
+                // replaced by the research note (the card shows both).
+                let built13 = jobs[location]?.job.firmware?.info.buildVersion == IPSWBuilder13.build
+                notify(title: "HomePod restored",
+                       body: built13 ? IPSWBuilder13.researchNote
+                                     : "Unplug power, then USB, remove the adapter, and set it up in the Home app.")
             }
         } else if case .failed = snap.outcome {
             notify(title: "HomePod restore stopped", body: snap.primaryIssue?.title ?? snap.status)
@@ -529,6 +573,8 @@ final class AppModel: ObservableObject {
 
     func startBuild(_ release: BuildableRelease) {
         guard build?.running != true else { return }
+        // 13.x needs the 2020-era recipe (pbzx payloads, 17M61 keys, patched asr).
+        if release.recipe == .makeipsw13 { startBuild13(release); return }
         let b = IPSWBuilder(release: release)
         builder = b
         build = BuildState(release: release, update: .init(stage: .checking, progress: nil, detail: ""), log: [], error: nil, finished: nil)
@@ -554,7 +600,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func cancelBuild() { builder?.cancel() }
+    func cancelBuild() { builder?.cancel(); builder13?.cancel() }
     func clearBuild() { if build?.running != true { build = nil } }
 
     // MARK: - Support

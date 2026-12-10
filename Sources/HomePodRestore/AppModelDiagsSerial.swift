@@ -527,6 +527,31 @@ extension AppModel {
         }
     }
 
+    /// Whatever the pod printed on its own — the boot log, if the adapter was
+    /// connected while it booted.
+    var diagsConsoleText: String {
+        diagsLog.filter { $0.kind == .console }.map(\.text).joined(separator: "\n")
+    }
+
+    var canDecodeDiagsBootLog: Bool { !diagsConsoleText.isEmpty }
+
+    /// Decodes the `tag:line` pairs in the console output and appends the
+    /// reading as a note: which subsystems the boot reached, and the last line
+    /// we can place. Runs entirely on the Mac — the HomePod isn't touched.
+    func decodeDiagsBootLog() {
+        let label = "Decode boot log"
+        let text = diagsConsoleText
+        guard !text.isEmpty else {
+            appendDiagsNote(label, "Nothing has arrived on the serial port yet. Connect the adapter before the HomePod boots, so its boot log lands here.")
+            return
+        }
+        guard let report = BootLogDecoder.decodeWithBundledTables(log: text) else {
+            appendDiagsNote(label, "The iBoot tag tables aren't in this build (Resources/bootlog is missing from the app bundle), so there is nothing to decode against.")
+            return
+        }
+        appendDiagsNote(label, report.summary)
+    }
+
     func clearDiagsLog() {
         diagsLog.removeAll()
         diagsLogRevision &+= 1

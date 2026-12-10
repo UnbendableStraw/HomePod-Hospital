@@ -1,0 +1,491 @@
+#!/bin/sh
+# hpdiag-installed - what is actually installed on this HomePod (READ-ONLY)
+#
+# Runs on the HomePod SSH ramdisk. Output: one JSON object between
+# ===HPDIAG_JSON_BEGIN=== / ===HPDIAG_JSON_END===. Nothing on NAND is written:
+# every mount here is read-only (`mount_apfs -o ro`) and is unmounted again
+# before the JSON is printed.
+#
+# What it answers (backlog items 3, 7 and 11; research log R41, R47.0, R47.1,
+# R46.0, R49.3, R57.5):
+#   - NVRAM (`nvram -p`): the ota-* update history, boot/recovery breadcrumbs,
+#     the obliteration flags, root-live-fs, auto-boot, our nicsfix-* markers.
+#   - the boot snapshot on the System volume (`snaputil -l`) and whether the
+#     pod boots from it or from the live volume (R41.2 resolution order:
+#     NVRAM root-live-fs != 0 -> live; else the com.apple.os.update-* snapshot).
+#   - build identity of BOTH the live volume and the boot snapshot, using the
+#     markers of R47.0: /usr/libexec entry count (17M61: 132, 24K157: 227),
+#     /sbin/launchd size (365776 vs 588512), exclaves in /usr/libexec (0 vs 2),
+#     SystemVersion.plist, and which launchd job cache exists (mrm.plist on
+#     17M61, /System/Library/xpc/launchd.plist on 24K157).
+#   - whether the Update volume (disk1s3) mounts and what is staged there.
+PATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin:/usr/local/sbin; export PATH
+LC_ALL=C
+export LC_ALL
+
+# ---- shared helpers (duplicated in every hpdiag-* script on purpose, so each
+# ---- script stays standalone and can be copied/run on its own) --------------
+# Tools: the SSH ramdisk (audioOS 17.5 restore ramdisk + SSHRD overlay) has NO
+# awk, tr, sort, od, strings, base64 or timeout (job 589 is the authority).
+# Everything below uses only shell builtins (POSIX sh features - /bin/sh there
+# is bash 3.2) plus sed, grep, head, cut and wc, all of which the ramdisk
+# carries. Keep it that way.
+TAB=$(printf '\t')
+NL='
+'
+UC=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+LC=abcdefghijklmnopqrstuvwxyz
+J=""       # accumulated ,"key":value pairs for the output object
+NOTES=""   # human-readable notes, joined with "; "
+
+have() { command -v "$1" >/dev/null 2>&1; }
+# ioreg wrapper (kept for parity with the other hpdiag-* scripts; this script
+# does not call ioreg at all - R56.3: targeted ioreg has twice killed a session).
+ESC=$(printf '\033')
+ior() { ioreg -w 0 "$@" 2>/dev/null | sed -e "s/${ESC}\[[0-9;]*m//g"; }
+# Keep printable ASCII + newlines only, so output can never break JSON.
+# (LC_ALL=C, so the bracket range is plain bytes 0x20-0x7e.)  NOTE: this turns
+# TABs into spaces - split name/value on TAB BEFORE cleaning.
+clean() { sed -e "s/$TAB/ /g" -e 's/[^ -~]//g'; }
+esc() { sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+# stdin lines -> one line, joined with "," / with a literal \n
+joincomma() { sed -e ':a' -e '$!N' -e 's/\n/,/' -e 'ta'; }
+joinnl() { sed -e ':a' -e '$!N' -e 's/\n/\\n/' -e 'ta'; }
+# lowercase stdin (ASCII)
+lower() { sed -e "y/$UC/$LC/"; }
+# stdin -> one JSON string literal (newlines become \n)
+json_str() { printf '"%s"' "$(clean | esc | joinnl)"; }
+jstr() { printf '%s' "$1" | json_str; }
+# Raw text for the app's "show raw" view, capped so SSH output stays small
+# ($2 overrides the cap for one call).
+jraw() { printf '%s' "$1" | head -c "${2:-${HPDIAG_RAW_MAX:-6000}}" | json_str; }
+# Number if plain decimal, quoted string otherwise, nothing if empty.
+jnum() {
+  case "$1" in
+    '') ;;
+    0) printf 0 ;;
+    0*|*[!0-9]*) jstr "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+# lines -> JSON array of strings (trimmed, de-duplicated, capped at $1 lines)
+lines_json() {
+  lj_body=$(clean | sed -e 's/^[ |]*//' | {
+    lj_n=0; lj_seen=$NL
+    while IFS= read -r lj_l || [ -n "$lj_l" ]; do
+      [ "$lj_n" -lt "${1:-60}" ] || break
+      [ -n "$lj_l" ] || continue
+      case "$lj_seen" in *"$NL$lj_l$NL"*) continue ;; esac
+      lj_seen="$lj_seen$lj_l$NL"; lj_n=$((lj_n + 1))
+      [ "${#lj_l}" -gt 300 ] && lj_l="$(printf '%s\n' "$lj_l" | cut -c 1-300)..."
+      printf '%s\n' "$lj_l"
+    done
+  } | esc | sed -e 's/^.*$/"&"/' | joincomma)
+  printf '[%s]' "$lj_body"
+}
+add() { [ -n "$2" ] && J="$J,\"$1\":$2"; return 0; }
+note() { NOTES="${NOTES}${NOTES:+; }$1"; }
+# finish <ok:true|false> <verdict>  -- print the framed JSON object and exit
+finish() {
+  [ -n "$NOTES" ] && add note "$(jstr "$NOTES")"
+  printf '%s\n' '===HPDIAG_JSON_BEGIN==='
+  printf '{"tool":"%s","ok":%s,"verdict":"%s"%s}\n' "$TOOL" "$1" "$2" "$J"
+  printf '%s\n' '===HPDIAG_JSON_END==='
+  exit 0
+}
+# sed/grep/head/cut/wc do all the parsing; if one is missing every value would
+# come back silently empty, so report that instead (uses no helper that needs them).
+need_tools() {
+  for t in sed grep head cut wc; do
+    have "$t" || { J="$J,\"error\":\"required tool '$t' not found on this ramdisk\""; finish false info; }
+  done
+}
+# ---- end shared helpers ------------------------------------------------------
+
+TOOL=installed
+need_tools
+
+# Every mount this script makes is recorded here and undone by `cleanup`
+# before the JSON is printed. Read-only mounts need no sync, but they are still
+# unmounted so the next feature on this boot finds the mount points free.
+OWN_MNT1=0; OWN_MNT2=0; OWN_MNT3=0
+cleanup() {
+  [ "$OWN_MNT2" = 1 ] && { umount /mnt2 2>&1; OWN_MNT2=0; }
+  [ "$OWN_MNT3" = 1 ] && { umount /mnt3 2>&1; OWN_MNT3=0; }
+  [ "$OWN_MNT1" = 1 ] && { sync 2>/dev/null; umount /mnt1 2>&1; OWN_MNT1=0; }
+  return 0
+}
+# Is anything mounted at $1 right now? (`mount` with no arguments lists mounts.)
+is_mounted() { mount 2>/dev/null | grep -q " on $1 "; }
+
+# =============================================================================
+# 1. NVRAM  (`nvram -p` reads the IORegistry /options node; R30.3, R47.0)
+#    Output format on this ramdisk: one variable per line, `name<TAB>value`
+#    (job 618). Non-printable bytes inside a value are printed as %xx by nvram
+#    itself (e.g. `obliteration  handle_message: Obliteration Complete%0a`), so
+#    a value never spans lines. Lines without a TAB are nvram's own messages.
+#    READ-ONLY: this script never runs `nvram name=value`, `-d` or `-c`.
+# =============================================================================
+NV=""; nv_ok=false; nv_lines=0
+if have nvram; then
+  NV=$(nvram -p 2>&1)
+  nv_rc=$?
+  nv_lines=$(( $(printf '%s\n' "$NV" | grep -c "$TAB") ))
+  if [ "$nv_rc" -eq 0 ] && [ "$nv_lines" -gt 0 ]; then nv_ok=true
+  else note "nvram -p returned rc=$nv_rc with $nv_lines variable lines"; fi
+else
+  note "nvram not found on this ramdisk - NVRAM section skipped"
+fi
+# nvget NAME -> prints the value (may be empty), rc 0 if the NAME is present.
+# Presence and emptiness are reported separately on purpose (R57.5: a
+# `grep '^name'` test cannot tell an emptied variable from a set one).
+nvget() {
+  printf '%s\n' "$NV" | {
+    while IFS= read -r ng_l || [ -n "$ng_l" ]; do
+      case "$ng_l" in "$1$TAB"*) printf '%s' "${ng_l#*"$TAB"}"; exit 0 ;; esac
+    done
+    exit 1
+  }
+}
+# The keys the app reads by name (the brief's list). nicsfix-* is added below
+# by prefix. Values are capped so a long breadcrumb trail cannot bloat the JSON.
+NV_KEYS="ota-original-os-version ota-original-base-os-version ota-os-version ota-brain-version ota-result ota-outcome ota-uuid ota-breadcrumbs ota-retry-enabled OTA-fsck-metrics boot-breadcrumbs recovery-breadcrumbs oblit-begins obliteration root-live-fs auto-boot bootdelay boot-args backlight-nits backlight-level SystemAudioVolumeSaved debug-uarts"
+NV_VALUE_MAX=${HPDIAG_NV_VALUE_MAX:-3000}
+nv_vars=""; nv_names=""; nv_count=0
+if [ "$nv_ok" = true ]; then
+  # All names, in nvram's own order (the app shows them and the raw text).
+  nv_names=$(printf '%s\n' "$NV" | grep "$TAB" | cut -f1)
+  nv_count=$(( $(printf '%s\n' "$nv_names" | grep -c . ) ))
+  # name -> value map for the keys of interest + every nicsfix-* marker.
+  nv_want="$NV_KEYS $(printf '%s\n' "$nv_names" | grep -e '^nicsfix-' | joincomma | sed -e 's/,/ /g')"
+  for k in $nv_want; do
+    if v=$(nvget "$k"); then
+      [ "${#v}" -gt "$NV_VALUE_MAX" ] && v="$(printf '%s\n' "$v" | cut -c 1-"$NV_VALUE_MAX")..."
+      nv_vars="$nv_vars${nv_vars:+,}$(jstr "$k"):$(jstr "$v")"
+    fi
+  done
+fi
+nv_raw=""
+if [ -n "$NV" ]; then
+  # Raw text, every value trimmed to 400 chars so one long trail cannot push
+  # the rest of the dump past the cap.
+  nv_raw=$(printf '%s\n' "$NV" | sed -e 's/^\(.\{400\}\).*$/\1.../')
+fi
+nvj="{\"available\":$( [ "$nv_ok" = true ] && printf true || printf false )"
+nvj="$nvj,\"count\":$nv_count,\"vars\":{$nv_vars}"
+nvj="$nvj,\"allNames\":$(printf '%s\n' "$nv_names" | lines_json 200)"
+[ -n "$nv_raw" ] && nvj="$nvj,\"raw\":$(jraw "$nv_raw" "${HPDIAG_NV_RAW_MAX:-16000}")"
+nvj="$nvj}"
+add nvram "$nvj"
+# Pulled out for the pod-side verdict (the Mac recomputes all of this).
+rlf=""; rlf_present=false
+if rlf=$(nvget root-live-fs); then rlf_present=true; fi
+oblit_begins=$(nvget oblit-begins) || oblit_begins=""
+oblit_done=$(nvget obliteration) || oblit_done=""
+
+# =============================================================================
+# 2. The System volume, mounted READ-ONLY at /mnt1, verified by CONTENT.
+#    /dev/disk1s1 has been the System volume on every job of the current
+#    series (route2/*.sh all hardcode it), but BSD numbering is not stable
+#    across ramdisk boots: on 2026-11-24 the main APFS container was disk2 (via
+#    disk0s1) and disk1s1 was the small Recovery volume whose whole content is
+#    one `boot/` directory (research log, "Where /boot actually is"). So the
+#    volume is mounted ro, LOOKED AT, and only used if it has a System layout.
+#    The one bounded fallback is the other container number seen on the bench
+#    (disk2s1). Only `s1` volumes are ever mounted: `s2` of any container is the
+#    encrypted Data volume, and mounting it hangs the ramdisk (R11 / brief).
+# =============================================================================
+# looks_like_system ROOT -> 0 when ROOT has the System-volume layout.
+# A stock live volume can be SPARSE (job 606: 49 /usr/libexec entries, no
+# launchd), so the test is the directory skeleton, not the files themselves;
+# launchd / SystemVersion.plist presence is reported in the identity block.
+looks_like_system() {
+  [ -d "$1/System/Library/CoreServices" ] && [ -d "$1/usr/libexec" ] && [ -d "$1/sbin" ]
+}
+# looks_like_data ROOT -> 0 when ROOT has a Data-volume layout (never expected,
+# because only s1 volumes are mounted; checked anyway so it is never read).
+looks_like_data() {
+  [ -d "$1/mobile" ] && [ -d "$1/db" ] && [ ! -d "$1/System/Library/CoreServices" ]
+}
+SYS_CONTAINER=""; SYS_DEV=""; sys_state="unmounted"; sys_detail=""; sys_tried=""
+mnt1_by=""
+if is_mounted /mnt1; then
+  # Something (an earlier script on this boot, e.g. sysvol-mount2.sh) already
+  # mounted /mnt1. Use it if it is a System volume; never unmount what we did
+  # not mount (it may be a read-write session that still needs its sync).
+  mnt1_by=existing
+  if looks_like_system /mnt1; then
+    sys_state="mounted"; sys_detail="already mounted at /mnt1 (left as found)"
+    SYS_DEV=$(mount 2>/dev/null | grep " on /mnt1 " | head -n 1 | cut -d' ' -f1)
+    case "$SYS_DEV" in /dev/disk[0-9]*s1) SYS_CONTAINER=${SYS_DEV%s1} ;; esac
+  else
+    sys_state="not-system"; sys_detail="/mnt1 is already mounted but does not have a System-volume layout"
+  fi
+else
+  mkdir -p /mnt1 2>/dev/null || { mount -uw / >/dev/null 2>&1; mkdir -p /mnt1 2>/dev/null; }   # R62.2: ro root; RAM-only remount, NAND untouched
+  for cand in /dev/disk1s1 /dev/disk2s1; do
+    [ -e "$cand" ] || { sys_tried="$sys_tried${sys_tried:+, }$cand (no such device)"; continue; }
+    m_out=$(mount_apfs -o ro "$cand" /mnt1 2>&1); m_rc=$?
+    if [ "$m_rc" -ne 0 ]; then
+      sys_tried="$sys_tried${sys_tried:+, }$cand (mount rc=$m_rc: $(printf '%s' "$m_out" | head -n 1))"
+      continue
+    fi
+    OWN_MNT1=1; mnt1_by=script
+    if looks_like_data /mnt1; then
+      # Must never happen for an s1 volume; unmount at once and stop probing.
+      umount /mnt1 2>&1; OWN_MNT1=0
+      sys_tried="$sys_tried${sys_tried:+, }$cand (DATA-volume layout - unmounted immediately)"
+      sys_state="not-system"; sys_detail="$cand has a Data-volume layout; refused"
+      break
+    fi
+    if looks_like_system /mnt1; then
+      SYS_DEV=$cand; SYS_CONTAINER=${cand%s1}
+      sys_state="mounted"; sys_detail="mounted read-only at /mnt1"
+      break
+    fi
+    top=$(ls /mnt1 2>/dev/null | head -n 12 | joincomma)
+    umount /mnt1 2>&1; OWN_MNT1=0
+    case "$top" in
+      boot) sys_tried="$sys_tried${sys_tried:+, }$cand (Recovery volume: only boot/)" ;;
+      *) sys_tried="$sys_tried${sys_tried:+, }$cand (not a System layout: $top)" ;;
+    esac
+  done
+  if [ "$sys_state" != mounted ] && [ "$sys_state" != not-system ]; then
+    sys_state="not-system"; sys_detail="no System volume found at disk1s1 or disk2s1"
+  fi
+fi
+svj="{\"state\":$(jstr "$sys_state")"
+[ -n "$SYS_DEV" ] && svj="$svj,\"device\":$(jstr "$SYS_DEV")"
+svj="$svj,\"isDisk1s1\":$( [ "$SYS_DEV" = /dev/disk1s1 ] && printf true || printf false )"
+[ -n "$mnt1_by" ] && svj="$svj,\"mountedBy\":$(jstr "$mnt1_by")"
+[ -n "$sys_detail" ] && svj="$svj,\"detail\":$(jstr "$sys_detail")"
+[ -n "$sys_tried" ] && svj="$svj,\"tried\":$(jstr "$sys_tried")"
+svj="$svj}"
+add systemVolume "$svj"
+[ "$sys_state" = mounted ] || note "System volume not available: $sys_detail${sys_tried:+ ($sys_tried)}"
+
+# =============================================================================
+# 3. Build identity of one root (live volume or mounted snapshot).  R47.0 table.
+# =============================================================================
+# fsize FILE -> byte count (BSD stat -f %z, falling back to wc -c), empty if absent
+fsize() {
+  [ -f "$1" ] || return 1
+  fs_v=$(stat -f %z "$1" 2>/dev/null)
+  case "$fs_v" in ''|*[!0-9]*) fs_v=$(wc -c < "$1" 2>/dev/null | sed -e 's/[^0-9]//g') ;; esac
+  printf '%s' "$fs_v"
+}
+# plist_xml_string KEY FILE -> the <string> that follows <key>KEY</key> (XML plists)
+plist_xml_string() {
+  sed -n -e "/<key>$1<\/key>/,/<\/string>/p" "$2" 2>/dev/null | grep -a -o '<string>[^<]*</string>' | head -n 1 | sed -e 's/<[^>]*>//g'
+}
+# ident ROOT -> prints a JSON object describing the build at ROOT
+ident() {
+  r=$1
+  o="{\"root\":$(jstr "$r")"
+  svp="$r/System/Library/CoreServices/SystemVersion.plist"
+  build=""; pver=""; fmt="missing"; svraw=""
+  if [ -f "$svp" ]; then
+    sz=$(fsize "$svp")
+    # The plist can be binary (bplist00) or XML. There is no plutil on the
+    # ramdisk, so: XML -> key/string pairs with sed; bplist -> the printable
+    # runs (grep -a on the 4-char-plus ASCII runs; no strings(1) here) and the
+    # first token shaped like a build number. The runs are recorded raw so the
+    # Mac can re-derive both values if this heuristic is ever wrong.
+    head8=$(head -c 8 "$svp" 2>/dev/null | clean)
+    case "$head8" in
+      bplist*) fmt=bplist ;;
+      *) if head -c 512 "$svp" 2>/dev/null | grep -a -q '<plist'; then fmt=xml; else fmt=unknown; fi ;;
+    esac
+    svraw=$(head -c 4096 "$svp" 2>/dev/null | grep -a -o -E '[ -~]{4,}' | head -n 40)
+    if [ "$fmt" = xml ]; then
+      build=$(plist_xml_string ProductBuildVersion "$svp")
+      pver=$(plist_xml_string ProductVersion "$svp")
+    fi
+    if [ -z "$build" ]; then
+      # bplist: a short ASCII string is stored as one type byte 0x50+len and
+      # the bytes, so "24K157" arrives inside a printable run as "V24K157"
+      # (0x56 = 'V'; 5 chars -> 'U', 7 -> 'W'). Build shape: two digits, one
+      # upper-case letter, two to four digits, optional lower-case suffix
+      # (17M61, 22K557, 24K157). The type-byte prefix keeps a UUID's hex from
+      # ever matching; the second form is the fallback without it.
+      build=$(printf '%s\n' "$svraw" | grep -a -o -E '[UVW][0-9]{2}[A-Z][0-9]{2,4}[a-z]?' | head -n 1 | cut -c 2-)
+      [ -n "$build" ] || build=$(printf '%s\n' "$svraw" | grep -a -o -E '(^|[^0-9A-Za-z-])[0-9]{2}[A-Z][0-9]{2,4}[a-z]?($|[^0-9A-Za-z-])' | head -n 1 | sed -e 's/^[^0-9]//' -e 's/[^0-9a-z]$//')
+    fi
+    if [ -z "$pver" ]; then
+      pver=$(printf '%s\n' "$svraw" | grep -a -o -E '[UVW][0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 | cut -c 2-)
+      [ -n "$pver" ] || pver=$(printf '%s\n' "$svraw" | grep -a -o -E '(^|[^0-9.])[0-9]+\.[0-9]+(\.[0-9]+)?($|[^0-9.])' | head -n 1 | sed -e 's/^[^0-9]//' -e 's/[^0-9]$//')
+    fi
+    o="$o,\"systemVersionBytes\":$(jnum "$sz")"
+  fi
+  o="$o,\"systemVersionFormat\":$(jstr "$fmt")"
+  [ -n "$build" ] && o="$o,\"productBuildVersion\":$(jstr "$build")"
+  [ -n "$pver" ] && o="$o,\"productVersion\":$(jstr "$pver")"
+  [ -n "$svraw" ] && o="$o,\"systemVersionRaw\":$(printf '%s\n' "$svraw" | lines_json 40)"
+  if [ -d "$r/usr/libexec" ]; then
+    le=$(ls "$r/usr/libexec" 2>/dev/null | wc -l | sed -e 's/[^0-9]//g')
+    ex=$(ls "$r/usr/libexec" 2>/dev/null | grep -c -i exclave)
+    o="$o,\"libexecCount\":$(jnum "${le:-0}"),\"exclaves\":$(jnum "${ex:-0}")"
+  else
+    o="$o,\"libexecCount\":0,\"exclaves\":0,\"libexecMissing\":true"
+  fi
+  if [ -d "$r/System/Library/LaunchDaemons" ]; then
+    ld=$(ls "$r/System/Library/LaunchDaemons" 2>/dev/null | wc -l | sed -e 's/[^0-9]//g')
+    o="$o,\"launchDaemonsCount\":$(jnum "${ld:-0}")"
+  fi
+  lb=$(fsize "$r/sbin/launchd") && o="$o,\"launchdBytes\":$(jnum "$lb")"
+  o="$o,\"launchdPresent\":$( [ -f "$r/sbin/launchd" ] && printf true || printf false )"
+  # launchd job cache: 17M61 keeps the signed cache at Caches/.../mrm.plist,
+  # 24K157 at System/Library/xpc/launchd.plist (R47.0).
+  mrm=$(fsize "$r/System/Library/Caches/com.apple.xpc.launchd/mrm.plist") && o="$o,\"mrmPlistBytes\":$(jnum "$mrm")"
+  xpc=$(fsize "$r/System/Library/xpc/launchd.plist") && o="$o,\"xpcLaunchdPlistBytes\":$(jnum "$xpc")"
+  if [ -n "$mrm" ]; then o="$o,\"launchdCache\":\"/System/Library/Caches/com.apple.xpc.launchd/mrm.plist\""
+  elif [ -n "$xpc" ]; then o="$o,\"launchdCache\":\"/System/Library/xpc/launchd.plist\""; fi
+  # The two boot tasks that are benign when absent (R47.1) and their
+  # research-pod rename (`.nicsfix-orig`). Presence only - nothing is touched.
+  o="$o,\"obliteratorPresent\":$( [ -e "$r/usr/libexec/mobile_obliterator" ] && printf true || printf false )"
+  o="$o,\"obliteratorRenamed\":$( [ -e "$r/usr/libexec/mobile_obliterator.nicsfix-orig" ] && printf true || printf false )"
+  o="$o,\"msuEarlyBootPresent\":$( [ -e "$r/usr/libexec/MSUEarlyBootTask" ] && printf true || printf false )"
+  o="$o,\"msuEarlyBootRenamed\":$( [ -e "$r/usr/libexec/MSUEarlyBootTask.nicsfix-orig" ] && printf true || printf false )"
+  o="$o,\"binCount\":$(jnum "$(ls "$r/bin" 2>/dev/null | wc -l | sed -e 's/[^0-9]//g')")"
+  o="$o,\"sbinCount\":$(jnum "$(ls "$r/sbin" 2>/dev/null | wc -l | sed -e 's/[^0-9]//g')")"
+  printf '%s}' "$o"
+}
+
+# =============================================================================
+# 4. Snapshots on the System volume, and the boot snapshot (R41.2, job 606/620)
+#    `snaputil -l VOL` lists one snapshot name per line. Only -l is ever used:
+#    `snaputil -r` destroyed a volume (R38.1) and is never emitted here.
+# =============================================================================
+snap_list=""; snap_names=""; boot_snap=""; snap_ok=false; snap_note=""
+if [ "$sys_state" = mounted ]; then
+  if have snaputil; then
+    snap_list=$(snaputil -l /mnt1 2>&1); s_rc=$?
+    if [ "$s_rc" -eq 0 ]; then
+      snap_ok=true
+      snap_names=$(printf '%s\n' "$snap_list" | grep -a -E -e '^[A-Za-z0-9._-]+$')
+      boot_snap=$(printf '%s\n' "$snap_list" | grep -a -o -E 'com\.apple\.os\.update-[0-9A-Fa-f]{40}' | head -n 1)
+    else
+      snap_note="snaputil -l rc=$s_rc: $(printf '%s' "$snap_list" | head -n 1)"
+    fi
+  else
+    snap_note="snaputil not found on this ramdisk"
+  fi
+else
+  snap_note="System volume not mounted"
+fi
+[ -n "$snap_note" ] && note "snapshot list unavailable: $snap_note"
+snj="{\"listed\":$snap_ok,\"names\":$(printf '%s\n' "$snap_names" | lines_json 20)"
+[ -n "$boot_snap" ] && snj="$snj,\"bootSnapshot\":$(jstr "$boot_snap")"
+[ -n "$snap_note" ] && snj="$snj,\"note\":$(jstr "$snap_note")"
+[ -n "$snap_list" ] && snj="$snj,\"raw\":$(jraw "$snap_list")"
+snj="$snj}"
+add snapshots "$snj"
+
+# =============================================================================
+# 5. Identity of the live volume, then of the boot snapshot mounted READ-ONLY
+#    at /mnt2 (`mount_apfs -s NAME -o ro DEV /mnt2`, the form job 606 proved).
+# =============================================================================
+live_j=""; snap_j=""
+if [ "$sys_state" = mounted ]; then
+  live_j=$(ident /mnt1)
+  add live "$live_j"
+  if [ -n "$boot_snap" ] && [ -n "$SYS_DEV" ]; then
+    if is_mounted /mnt2; then
+      snap_j="{\"absent\":false,\"mounted\":false,\"error\":\"/mnt2 is already in use on this boot\"}"
+      note "/mnt2 already mounted - boot snapshot not measured"
+    else
+      mkdir -p /mnt2 2>/dev/null || { mount -uw / >/dev/null 2>&1; mkdir -p /mnt2 2>/dev/null; }   # R62.2: ro root; RAM-only remount, NAND untouched
+      sm_out=$(mount_apfs -s "$boot_snap" -o ro "$SYS_DEV" /mnt2 2>&1); sm_rc=$?
+      if [ "$sm_rc" -eq 0 ]; then
+        OWN_MNT2=1
+        snap_j=$(ident /mnt2)
+        snap_j="${snap_j%\}},\"absent\":false,\"mounted\":true,\"name\":$(jstr "$boot_snap")}"
+        umount /mnt2 2>&1; OWN_MNT2=0
+      else
+        snap_j="{\"absent\":false,\"mounted\":false,\"name\":$(jstr "$boot_snap"),\"error\":$(jstr "$(printf '%s' "$sm_out" | head -n 2)")}"
+        note "could not mount the boot snapshot read-only (rc=$sm_rc)"
+      fi
+    fi
+  elif [ -n "$boot_snap" ]; then
+    # /mnt1 was mounted before this script ran and `mount` did not name a
+    # /dev/diskNs1 device for it, so there is nothing safe to pass to -s.
+    snap_j="{\"absent\":false,\"mounted\":false,\"name\":$(jstr "$boot_snap"),\"error\":\"device behind /mnt1 unknown - snapshot not mounted\"}"
+    note "device behind the existing /mnt1 mount unknown - boot snapshot not measured"
+  elif [ "$snap_ok" = true ]; then
+    # No com.apple.os.update-* snapshot: the pod boots its live volume (job 608).
+    snap_j="{\"absent\":true}"
+  else
+    snap_j="{\"absent\":false,\"mounted\":false,\"error\":\"snapshot list unavailable\"}"
+  fi
+  add snapshot "$snap_j"
+fi
+
+# =============================================================================
+# 6. The Update volume (s3 of the same container), read-only, top level only.
+#    This is where an OTA is staged (R47.0 left /usr/standalone/update and a
+#    dated firmware dir on the live volume; the volume itself is disk1s3).
+# =============================================================================
+if [ -n "$SYS_CONTAINER" ]; then
+  UPD_DEV="${SYS_CONTAINER}s3"
+  uj="{\"device\":$(jstr "$UPD_DEV")"
+  if is_mounted /mnt3; then
+    uj="$uj,\"mounted\":false,\"error\":\"/mnt3 is already in use on this boot\""
+  elif [ ! -e "$UPD_DEV" ]; then
+    uj="$uj,\"mounted\":false,\"error\":\"no such device\""
+  else
+    mkdir -p /mnt3 2>/dev/null || { mount -uw / >/dev/null 2>&1; mkdir -p /mnt3 2>/dev/null; }   # R62.2: ro root; RAM-only remount, NAND untouched
+    um_out=$(mount_apfs -o ro "$UPD_DEV" /mnt3 2>&1); um_rc=$?
+    if [ "$um_rc" -eq 0 ]; then
+      OWN_MNT3=1
+      ue=$(ls /mnt3 2>/dev/null | head -n 40)
+      uj="$uj,\"mounted\":true,\"entries\":$(printf '%s\n' "$ue" | lines_json 40)"
+      uj="$uj,\"entryCount\":$(jnum "$(ls /mnt3 2>/dev/null | wc -l | sed -e 's/[^0-9]//g')")"
+      umount /mnt3 2>&1; OWN_MNT3=0
+    else
+      uj="$uj,\"mounted\":false,\"error\":$(jstr "$(printf '%s' "$um_out" | head -n 2)")"
+    fi
+  fi
+  uj="$uj}"
+  add updateVolume "$uj"
+fi
+
+# =============================================================================
+# 7. Pod-side verdict (the Mac recomputes everything from the fields above).
+#    Boot root per R41.2: NVRAM root-live-fs with a non-zero VALUE -> live
+#    volume; else the com.apple.os.update-* snapshot if present; else live.
+# =============================================================================
+boots_from=live
+case "$rlf" in
+  ''|0|0x0|false) [ -n "$boot_snap" ] && boots_from=snapshot ;;
+  *) boots_from=live ;;
+esac
+add bootsFrom "$(jstr "$boots_from")"
+add rootLiveFSPresent "$rlf_present"
+[ "$rlf_present" = true ] && add rootLiveFS "$(jstr "$rlf")"
+# Obliteration flags by VALUE, not by name (R57.5). Note they are written when
+# an obliteration runs and are not known to be cleared afterwards, so a set
+# value is history that may or may not still be in progress (2026-11-26 04:25).
+oblit=false
+[ -n "$oblit_begins" ] || [ -n "$oblit_done" ] && oblit=true
+add obliterationFlagged "$oblit"
+
+verdict=pass
+if [ "$sys_state" != mounted ]; then verdict=info
+else
+  if [ "$oblit" = true ]; then verdict=warn; fi
+  # live vs snapshot: if both measured and the markers disagree, say so.
+  if [ -n "$live_j" ] && [ -n "$snap_j" ]; then
+    l_le=$(printf '%s' "$live_j" | grep -o '"libexecCount":[0-9]*' | cut -d: -f2)
+    s_le=$(printf '%s' "$snap_j" | grep -o '"libexecCount":[0-9]*' | cut -d: -f2)
+    l_lb=$(printf '%s' "$live_j" | grep -o '"launchdBytes":[0-9]*' | cut -d: -f2)
+    s_lb=$(printf '%s' "$snap_j" | grep -o '"launchdBytes":[0-9]*' | cut -d: -f2)
+    if [ -n "$s_le" ] && { [ "$l_le" != "$s_le" ] || [ "$l_lb" != "$s_lb" ]; }; then
+      verdict=warn; note "live volume differs from the boot snapshot (libexec $l_le vs $s_le, launchd ${l_lb:-absent} vs ${s_lb:-absent} bytes)"
+    fi
+  fi
+fi
+
+# Unmount everything this script mounted, THEN print. Nothing fragile after
+# the final umount (R56.8).
+cleanup
+finish true "$verdict"

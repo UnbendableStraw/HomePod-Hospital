@@ -211,13 +211,21 @@ extension AppModel {
         if nicotine.prepareBusy { return "Preparation is already running." }
         if nicotine.isBusy { return "Wait for the current boot to finish first." }
         if runningJobCount > 0 { return "Wait for the running restore to finish first." }
-        if syscfg?.running == true || diag?.running == true || fullDiag?.running == true {
+        if syscfg?.running == true || diag?.running == true || fullDiag?.running == true
+            || installed?.running == true || bootChain?.running == true || researchPod?.running == true
+            || recovery?.running == true {
             return "Another boot is in progress. Let it finish first."
         }
         let dfu = devices.filter { $0.mode == .dfu }
         if dfu.isEmpty { return DFUInstructions.short(then: "Build release boot loaders") }
         if devices.count > 1 { return "Connect only the one HomePod. This step can't choose between several." }
         if let ib = dfu[0].iboot, let why = A8BoardGate.bootBlocker(ib) { return why }
+        // R "15:47": a soft-demoted pod (CPFM 02) decrypts with the wrong GID
+        // keys and reports no error, so the loaders built from it would be
+        // garbage that looks fine. Refuse before gaster decrypt runs.
+        if let ib = dfu[0].iboot, let why = ib.bannerReport.decryptGuard {
+            return why + " Pull power and let it come back at CPFM 03 (the banner's CPFM is from enumeration; after ROM work, read the register)."
+        }
         return nil
     }
 
@@ -340,7 +348,9 @@ extension AppModel {
         }
         if nicotine.importBusy { return "Wait for the payload import to finish." }
         if runningJobCount > 0 { return "Wait for the running restore to finish first." }
-        if syscfg?.running == true || diag?.running == true || fullDiag?.running == true {
+        if syscfg?.running == true || diag?.running == true || fullDiag?.running == true
+            || installed?.running == true || bootChain?.running == true || researchPod?.running == true
+            || recovery?.running == true {
             return "Another boot is in progress. Let it finish first."
         }
         let dfu = devices.filter { $0.mode == .dfu }

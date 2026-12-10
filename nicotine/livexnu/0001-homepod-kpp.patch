@@ -1,0 +1,620 @@
+HomePod: coexist with XNU's EL3 monitor (KPP) -- C-R650..654 (v5: save/restore v0-v31,FPSR,FPCR around the trap)
+
+ arch/arm64/include/asm/kpp.h   |  21 ++++
+ arch/arm64/kernel/Makefile     |   2 +-
+ arch/arm64/kernel/cpufeature.c |   6 +
+ arch/arm64/kernel/fpsimd.c     |  12 +-
+ arch/arm64/kernel/kpp.c        | 265 +++++++++++++++++++++++++++++++++++++++++
+ arch/arm64/kernel/kpp_shim.S   | 119 ++++++++++++++++++
+ arch/arm64/kernel/setup.c      |   4 +
+ arch/arm64/mm/context.c        |  16 +--
+ arch/arm64/mm/proc.S           |  20 +++-
+ 9 files changed, 445 insertions(+), 20 deletions(-)
+
+diff --git a/arch/arm64/include/asm/kpp.h b/arch/arm64/include/asm/kpp.h
+new file mode 100644
+index 0000000..1156fb6
+--- /dev/null
++++ b/arch/arm64/include/asm/kpp.h
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * HomePod (T7000) Linux started out of a live XNU: coexistence with XNU's EL3
++ * monitor (KPP). See arch/arm64/kernel/kpp.c.
++ */
++#ifndef __ASM_KPP_H
++#define __ASM_KPP_H
++
++#include <linux/init.h>
++#include <linux/types.h>
++
++/* Enable FP/SIMD for EL0+EL1 through the only CPACR_EL1 access KPP accepts. */
++void kpp_fpsimd_enable(void);
++
++/* Called from setup_arch() right after paging_init(). */
++void __init kpp_takeover(void);
++
++/* True once TTBR1_EL1 holds XNU's value: nothing may write TTBR1_EL1 after that. */
++extern bool kpp_owns_ttbr1;
++
++#endif /* __ASM_KPP_H */
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index d2690c3..9145b1f 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -34,7 +34,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
+ 			   cpufeature.o alternative.o cacheinfo.o		\
+ 			   smp.o smp_spin_table.o topology.o smccc-call.o	\
+ 			   syscall.o proton-pack.o idle.o patching.o pi/	\
+-			   rsi.o jump_label.o
++			   rsi.o jump_label.o kpp.o kpp_shim.o
+ 
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+index efdff15..ba48671 100644
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -96,6 +96,7 @@
+ #include <asm/traps.h>
+ #include <asm/vectors.h>
+ #include <asm/virt.h>
++#include <asm/kpp.h>
+ 
+ #include <asm/spectre.h>
+ /* Kernel representation of AT_HWCAP and AT_HWCAP2 */
+@@ -1833,6 +1834,9 @@ static bool unmap_kernel_at_el0(const struct arm64_cpu_capabilities *entry,
+ 	char const *str = "kpti command line option";
+ 	bool meltdown_safe;
+ 
++	/* HomePod: KPTI rewrites TTBR1_EL1 on every entry/exit; XNU's monitor pins it. */
++	return false;
++
+ 	meltdown_safe = is_midr_in_range_list(kpti_safe_list);
+ 
+ 	/* Defer to CPU feature registers */
+@@ -4126,6 +4130,8 @@ subsys_initcall_sync(init_32bit_el0_mask);
+ 
+ static void __maybe_unused cpu_enable_cnp(struct arm64_cpu_capabilities const *cap)
+ {
++	if (kpp_owns_ttbr1)	/* HomePod: would rewrite TTBR1_EL1 (kpp.c) */
++		return;
+ 	cpu_enable_swapper_cnp();
+ }
+ 
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index e7f1682..64055be 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -46,6 +46,7 @@
+ #include <asm/sysreg.h>
+ #include <asm/traps.h>
+ #include <asm/virt.h>
++#include <asm/kpp.h>
+ 
+ #define FPEXC_IOF	(1 << 0)
+ #define FPEXC_DZF	(1 << 1)
+@@ -1495,10 +1496,10 @@ void do_fpsimd_acc(unsigned long esr, struct pt_regs *regs)
+ 	}
+ 
+ 	/*
+-	 * When FPSIMD is enabled, we should never take a trap unless something
+-	 * has gone very wrong.
++	 * HomePod: XNU's EL3 monitor relocks CPACR_EL1 (EL0 FP/SIMD trapped) on
++	 * every IRQ it takes while unlocked. Turn it back on through the monitor.
+ 	 */
+-	BUG();
++	kpp_fpsimd_enable();
+ }
+ 
+ /*
+@@ -2096,9 +2097,8 @@ static inline void fpsimd_hotplug_init(void) { }
+ 
+ void cpu_enable_fpsimd(const struct arm64_cpu_capabilities *__always_unused p)
+ {
+-	unsigned long enable = CPACR_EL1_FPEN_EL1EN | CPACR_EL1_FPEN_EL0EN;
+-	write_sysreg(read_sysreg(CPACR_EL1) | enable, CPACR_EL1);
+-	isb();
++	/* HomePod: no read-modify-write of CPACR_EL1 (arch/arm64/kernel/kpp.c) */
++	kpp_fpsimd_enable();
+ }
+ 
+ /*
+diff --git a/arch/arm64/kernel/kpp.c b/arch/arm64/kernel/kpp.c
+new file mode 100644
+index 0000000..2c40d33
+--- /dev/null
++++ b/arch/arm64/kernel/kpp.c
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * HomePod (Apple T7000): Linux started out of a live XNU has to coexist with
++ * XNU's EL3 monitor ("KPP", kpp-13.4.8-b238; nicotine notes C-R644..C-R650).
++ *
++ *  - CPTR_EL3.TCPAC traps every CPACR_EL1 access to EL3. Only
++ *    `msr cpacr_el1, x0` (ESR 0x62340400) is accepted. Anything else sets a
++ *    sticky "punished" flag, after which every trap injects a fake SError
++ *    at XNU's VBAR + 0x180.
++ *  - An accepted trap sets CPACR_EL1 = 0x300000, clears CPTR_EL3 and routes
++ *    IRQs to EL3. The next IRQ (the "tock", EL3 vector +0x480) copies the
++ *    CURRENT TTBR1_EL1 into TPIDR_EL3 and relocks (CPACR_EL1 = 0x100000, so
++ *    EL0 FP/SIMD traps again).
++ *  - On some accepted traps it checks SCTLR_EL1 (low 32 bits), TCR_EL1 and
++ *    VBAR_EL1 against XNU's locked values, TTBR1_EL1 against TPIDR_EL3 AND
++ *    against XNU's locked TTBR1, and then walks XNU's kernel page tables
++ *    from there. On other traps it hashes XNU's kernel pages.
++ *
++ * Given kpp=<sctlr>,<tcr>,<ttbr1>,<vbar> (XNU's values, hex):
++ *  1. TTBR1_EL1 becomes XNU's value for good. Linux's kernel root table IS the
++ *     page XNU's TTBR1 points at: XNU's slots stay, Linux's are added (a slot
++ *     both want means we refuse). TCR.A1 is 0 (proc.S) and ASIDs live in
++ *     TTBR0 (context.c), so nothing writes TTBR1_EL1 again.
++ *  2. kpp_keep=<pa>+<len>[,...] reserves XNU's page-table pages under it.
++ *     kpp_drop=<slot>[,...] lets Linux take those XNU root slots (job 2177:
++ *     XNU uses slot 0, which is also Linux's linear map; KPP's walker only
++ *     walks the kernelcache range, slot 0xc0).
++ *  3. Every CPACR write goes through __kpp_cpacr_shim (kpp_shim.S), which
++ *     shows XNU's SCTLR/TCR/VBAR to the monitor for that one instruction,
++ *     running from an identity block that is valid under both TCRs.
++ * Without kpp= none of this happens, and the FP enable is the bare x0-form
++ * write (Image-T5's behaviour: accepted until the first register check).
++ */
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/kernel.h>
++#include <linux/memblock.h>
++#include <linux/moduleparam.h>
++#include <linux/mm.h>
++#include <linux/printk.h>
++#include <linux/string.h>
++#include <linux/bitmap.h>
++#include <asm/kpp.h>
++#include <asm/memory.h>
++#include <asm/pgtable-hwdef.h>
++#include <asm/sections.h>
++#include <asm/sysreg.h>
++#include <asm/tlbflush.h>
++
++struct kpp_shim_regs {			/* layout is kpp_shim.S's */
++	u64 sctlr, tcr;			/* 0x00 */
++	u64 vbar, idmap_ttbr0;		/* 0x10 */
++	u64 idmap_entry, cpacr;		/* 0x20 */
++	u64 fpsave;			/* 0x30 */
++};
++
++asmlinkage void __kpp_cpacr_shim(const struct kpp_shim_regs *r);
++extern char __kpp_shim_idmap[];
++
++static struct kpp_shim_regs kpp_regs __ro_after_init;
++static bool kpp_shim_ready __ro_after_init;
++bool kpp_owns_ttbr1 __ro_after_init;
++
++static bool kpp_requested __initdata;
++static u64 kpp_ttbr1 __initdata;
++static DECLARE_BITMAP(kpp_drop, 512) __initdata;
++static unsigned long kpp_calls;
++/* v0-v31 + FPSR/FPCR across the trap: KPP's handler clobbers SIMD registers. */
++static u8 kpp_fpsave[0x210] __aligned(16);
++
++/* /sys/module/homepod_kpp/parameters/cpacr_writes: every CPACR write since boot, i.e. one
++ * per relock (KPP's IRQ tock) that EL0 then hit with an FP instruction, plus the boot one. */
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "homepod_kpp."
++module_param_named(cpacr_writes, kpp_calls, ulong, 0444);
++
++/* Read as L0 under Linux's TCR (T0SZ 16) and as L1 under XNU's (T0SZ 26). */
++static u64 kpp_idmap_t[512] __page_aligned_bss;
++static u64 kpp_idmap_l1[512] __page_aligned_bss;
++
++#define KPP_ROOT_MASK	GENMASK_ULL(47, 12)
++#define KPP_IDENT_GB	32			/* 0x800000000: all of DRAM */
++#define KPP_CPACR_FP	(CPACR_EL1_FPEN_EL1EN | CPACR_EL1_FPEN_EL0EN)
++
++static int __init kpp_parse(char *p)
++{
++	u64 v[4];
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		char *c = strsep(&p, ",");
++
++		if (!c || kstrtou64(c, 16, &v[i])) {
++			pr_err("kpp: want kpp=<sctlr>,<tcr>,<ttbr1>,<vbar> in hex\n");
++			return -EINVAL;
++		}
++	}
++	kpp_regs.sctlr = v[0];
++	kpp_regs.tcr = v[1];
++	kpp_ttbr1 = v[2];
++	kpp_regs.vbar = v[3];
++	kpp_requested = true;
++	/* Nothing may be allocated in XNU's root page before kpp_takeover(). */
++	memblock_reserve(kpp_ttbr1 & KPP_ROOT_MASK, PAGE_SIZE);
++	return 0;
++}
++early_param("kpp", kpp_parse);
++
++static int __init kpp_keep_parse(char *p)
++{
++	while (p && *p) {
++		char *c = strsep(&p, ",");
++		char *len = strchr(c, '+');
++		u64 base, size;
++
++		if (!len)
++			goto bad;
++		*len++ = '\0';
++		if (kstrtou64(c, 16, &base) || kstrtou64(len, 16, &size) || !size)
++			goto bad;
++		memblock_reserve(base, size);
++		pr_info("kpp: keeping XNU's %#llx..%#llx\n", base, base + size);
++	}
++	return 0;
++bad:
++	pr_err("kpp: want kpp_keep=<pa>+<len>[,<pa>+<len>...] in hex\n");
++	return -EINVAL;
++}
++early_param("kpp_keep", kpp_keep_parse);
++
++static int __init kpp_drop_parse(char *p)
++{
++	while (p && *p) {
++		char *c = strsep(&p, ",");
++		unsigned int slot;
++
++		if (kstrtouint(c, 0, &slot) || slot >= 512) {
++			pr_err("kpp: want kpp_drop=<slot>[,<slot>...]\n");
++			return -EINVAL;
++		}
++		__set_bit(slot, kpp_drop);
++	}
++	return 0;
++}
++early_param("kpp_drop", kpp_drop_parse);
++
++static bool __init kpp_overlaps(u64 a, u64 b, u64 s, u64 e)
++{
++	return a < e && s < b;
++}
++
++void __init kpp_takeover(void)
++{
++	u64 root = kpp_ttbr1 & KPP_ROOT_MASK;
++	u64 kstart = __pa_symbol(_text), kend = __pa_symbol(_end);
++	u64 shim = __pa_symbol(__kpp_shim_idmap);
++	u64 tcr = read_sysreg(tcr_el1);
++	u64 *lin = (u64 *)init_mm.pgd, *xnu, blk;
++	int i, clash = 0, ours = 0, theirs = 0;
++
++	if (!kpp_requested)
++		return;
++	pr_info("kpp: XNU sctlr=%llx tcr=%llx ttbr1=%llx vbar=%llx\n",
++		kpp_regs.sctlr, kpp_regs.tcr, kpp_ttbr1, kpp_regs.vbar);
++
++	if (kpp_ttbr1 & GENMASK_ULL(11, 1)) {
++		pr_err("kpp: TTBR1 %#llx: root not 4K aligned, not taking over\n", kpp_ttbr1);
++		return;
++	}
++	if (((tcr >> 16) & 0x3f) < 25)
++		pr_warn("kpp: T1SZ %llu: Linux walks the shared root as L0, so XNU's slots\n"
++			"kpp: are read one level off (page descriptors as tables). Use VA_BITS=39.\n",
++			(tcr >> 16) & 0x3f);
++	if (tcr & BIT(22)) {
++		pr_err("kpp: TCR_EL1.A1 is set (%#llx), not taking over\n", tcr);
++		return;
++	}
++	if (!memblock_is_memory(root)) {
++		pr_err("kpp: root %#llx is not Linux memory, not taking over\n", root);
++		return;
++	}
++	if (kpp_overlaps(root, root + PAGE_SIZE, kstart, kend) ||
++	    (phys_initrd_size &&
++	     kpp_overlaps(root, root + PAGE_SIZE, phys_initrd_start,
++			  phys_initrd_start + phys_initrd_size))) {
++		pr_err("kpp: root %#llx lies under the kernel or initrd\n", root);
++		return;
++	}
++	if ((shim >> 30) != KPP_IDENT_GB || ((shim + PAGE_SIZE) >> 30) != KPP_IDENT_GB) {
++		pr_err("kpp: shim at %#llx is outside the identity GB\n", shim);
++		return;
++	}
++
++	xnu = (u64 *)__va(root);
++	for (i = 0; i < PTRS_PER_PGD; i++) {
++		u64 l = READ_ONCE(lin[i]), x = READ_ONCE(xnu[i]);
++
++		if (x) {
++			theirs++;
++			pr_info("kpp: XNU slot %3d = %016llx%s\n", i, x,
++				!l ? "" : test_bit(i, kpp_drop) ?
++				"   <-- Linux takes it (kpp_drop)" :
++				"   <-- Linux wants this slot too");
++		}
++		if (l)
++			ours++;
++		if (l && x && l != x && !test_bit(i, kpp_drop))
++			clash++;
++	}
++	if (clash) {
++		pr_err("kpp: %d slot(s) wanted by both, not taking over\n", clash);
++		return;
++	}
++
++	for (i = 0; i < PTRS_PER_PGD; i++) {
++		u64 l = READ_ONCE(lin[i]);
++
++		if (l)
++			WRITE_ONCE(xnu[i], l);
++	}
++	dsb(ishst);
++	init_mm.pgd = (pgd_t *)xnu;
++	/* Same translations for every Linux VA, so no break-before-make needed. */
++	write_sysreg(kpp_ttbr1, ttbr1_el1);
++	isb();
++	local_flush_tlb_all();
++	kpp_owns_ttbr1 = true;
++	pr_info("kpp: TTBR1_EL1 = %#llx: XNU's root page, %d XNU + %d Linux slots\n",
++		kpp_ttbr1, theirs, ours);
++
++	/* 1 GiB identity block over DRAM: normal WB, EL1 read-only, executable. */
++	blk = ((u64)KPP_IDENT_GB << 30) | PMD_TYPE_SECT | PMD_SECT_AF | PMD_SECT_S |
++	      PMD_SECT_RDONLY | PMD_ATTRINDX(MT_NORMAL);
++	kpp_idmap_t[0] = __pa_symbol(kpp_idmap_l1) | PMD_TYPE_TABLE;
++	kpp_idmap_t[KPP_IDENT_GB] = blk;
++	kpp_idmap_l1[KPP_IDENT_GB] = blk;
++	dsb(ishst);
++	kpp_regs.idmap_ttbr0 = __pa_symbol(kpp_idmap_t);
++	kpp_regs.idmap_entry = shim;
++	kpp_regs.cpacr = KPP_CPACR_FP;
++	kpp_regs.fpsave = (u64)kpp_fpsave;
++	kpp_shim_ready = true;
++	pr_info("kpp: CPACR shim at %#llx, identity table %#llx\n",
++		shim, kpp_regs.idmap_ttbr0);
++}
++
++void kpp_fpsimd_enable(void)
++{
++	unsigned long n = ++kpp_calls;
++
++	/* Printed BEFORE the trap: if the monitor punishes it, the attempt number
++	 * is the last line on the UART. */
++	if (n <= 16 || !(n & 4095))
++		pr_info("kpp: CPACR write #%lu via %s\n", n, kpp_shim_ready ? "shim" : "bare x0");
++	if (kpp_shim_ready) {
++		__kpp_cpacr_shim(&kpp_regs);
++		return;
++	}
++	/* Never read-modify-write: KPP punishes every form but this one. */
++	{
++		register unsigned long x0 asm("x0") = KPP_CPACR_FP;
++
++		asm volatile("msr cpacr_el1, %0\n\tisb" : : "r" (x0) : "memory");
++	}
++}
+diff --git a/arch/arm64/kernel/kpp_shim.S b/arch/arm64/kernel/kpp_shim.S
+new file mode 100644
+index 0000000..c191e11
+--- /dev/null
++++ b/arch/arm64/kernel/kpp_shim.S
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * HomePod: present XNU's SCTLR_EL1, TCR_EL1 and VBAR_EL1 to XNU's EL3 monitor
++ * for exactly one instruction -- `msr cpacr_el1, x0` -- see kpp.c.
++ *
++ * void __kpp_cpacr_shim(const struct kpp_shim_regs *r)
++ *   r->sctlr, r->tcr, r->vbar   XNU's locked values
++ *   r->idmap_ttbr0              PA of an identity table valid under both TCRs
++ *   r->idmap_entry              PA of __kpp_shim_idmap
++ *   r->cpacr                    value for x0
++ *   r->fpsave                   0x210-byte buffer (kernel VA): v0-v31, FPSR, FPCR
++ * KPP's EL3 handler hashes with NEON and does NOT preserve the lower ELs'
++ * SIMD registers (it uses v0-v3, v9-v13, v15, v17, v19, v20): job 2187's
++ * awk got 9.93689e+13 instead of 99999995000000 after 10036 traps. The trap
++ * here can land with a user task's FP state live in the registers
++ * (do_fpsimd_acc), so all of it is saved before and restored after.
++ * Clobbers x0-x17 only (all caller-saved), never touches memory after the
++ * first three loads, never uses the stack: while XNU's TCR is live, nothing
++ * in TTBR1 is where Linux expects it.
++ */
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++
++	.text
++SYM_FUNC_START(__kpp_cpacr_shim)
++	mrs	x17, daif
++	msr	daifset, #0xf
++	ldp	x2, x3, [x0]		// XNU SCTLR, XNU TCR
++	ldp	x4, x5, [x0, #16]	// XNU VBAR, identity TTBR0 (PA)
++	ldp	x6, x7, [x0, #32]	// __kpp_shim_idmap (PA), CPACR value
++	ldr	x15, [x0, #48]		// FP/SIMD save area (kernel VA)
++	stp	q0, q1, [x15, #0x0]
++	stp	q2, q3, [x15, #0x20]
++	stp	q4, q5, [x15, #0x40]
++	stp	q6, q7, [x15, #0x60]
++	stp	q8, q9, [x15, #0x80]
++	stp	q10, q11, [x15, #0xa0]
++	stp	q12, q13, [x15, #0xc0]
++	stp	q14, q15, [x15, #0xe0]
++	stp	q16, q17, [x15, #0x100]
++	stp	q18, q19, [x15, #0x120]
++	stp	q20, q21, [x15, #0x140]
++	stp	q22, q23, [x15, #0x160]
++	stp	q24, q25, [x15, #0x180]
++	stp	q26, q27, [x15, #0x1a0]
++	stp	q28, q29, [x15, #0x1c0]
++	stp	q30, q31, [x15, #0x1e0]
++	mrs	x16, fpsr
++	mrs	x10, fpcr
++	str	x16, [x15, #0x200]
++	str	x10, [x15, #0x208]
++	mrs	x8, sctlr_el1
++	mrs	x9, tcr_el1
++	mrs	x11, vbar_el1
++	mrs	x12, ttbr0_el1
++	adr	x13, .Lkpp_back
++	bic	x14, x9, #(1 << 7)	// TCR.EPD0 = 0: the identity map is a TTBR0 walk
++	msr	tcr_el1, x14
++	msr	ttbr0_el1, x5		// ASID 0
++	isb
++	tlbi	vmalle1
++	dsb	nsh
++	isb
++	br	x6			// continue at the physical address
++.Lkpp_back:
++	msr	ttbr0_el1, x12
++	msr	tcr_el1, x9
++	isb
++	tlbi	vmalle1			// nothing walked under XNU's TCR survives
++	dsb	nsh
++	isb
++	ldp	q0, q1, [x15, #0x0]
++	ldp	q2, q3, [x15, #0x20]
++	ldp	q4, q5, [x15, #0x40]
++	ldp	q6, q7, [x15, #0x60]
++	ldp	q8, q9, [x15, #0x80]
++	ldp	q10, q11, [x15, #0xa0]
++	ldp	q12, q13, [x15, #0xc0]
++	ldp	q14, q15, [x15, #0xe0]
++	ldp	q16, q17, [x15, #0x100]
++	ldp	q18, q19, [x15, #0x120]
++	ldp	q20, q21, [x15, #0x140]
++	ldp	q22, q23, [x15, #0x160]
++	ldp	q24, q25, [x15, #0x180]
++	ldp	q26, q27, [x15, #0x1a0]
++	ldp	q28, q29, [x15, #0x1c0]
++	ldp	q30, q31, [x15, #0x1e0]
++	ldr	x16, [x15, #0x200]
++	ldr	x10, [x15, #0x208]
++	msr	fpsr, x16
++	msr	fpcr, x10
++	msr	daif, x17
++	ret
++SYM_FUNC_END(__kpp_cpacr_shim)
++
++/* Runs at its physical address, through the identity block. Registers only. */
++SYM_FUNC_START(__kpp_shim_idmap)
++	msr	tcr_el1, x3		// XNU's: T0SZ=26 -> the same table read as L1
++	isb
++	tlbi	vmalle1
++	dsb	nsh
++	isb
++	msr	vbar_el1, x4
++	msr	sctlr_el1, x2		// MMU stays on
++	isb
++	mov	x0, x7
++	msr	cpacr_el1, x0		// trapped to EL3: KPP's checks run on THIS instruction
++	isb
++	msr	sctlr_el1, x8
++	isb
++	msr	vbar_el1, x11
++	bic	x14, x9, #(1 << 7)
++	msr	tcr_el1, x14		// Linux's again (identity still valid: dual-format table)
++	isb
++	tlbi	vmalle1
++	dsb	nsh
++	isb
++	br	x13
++SYM_FUNC_END(__kpp_shim_idmap)
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index 29c6100..88c6c8d 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -54,6 +54,7 @@
+ #include <asm/efi.h>
+ #include <asm/xen/hypervisor.h>
+ #include <asm/mmu_context.h>
++#include <asm/kpp.h>
+ 
+ static int num_standard_resources;
+ static struct resource *standard_resources;
+@@ -333,6 +334,9 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 
+ 	paging_init();
+ 
++	/* HomePod: adopt XNU's TTBR1 and arm the CPACR shim (kpp.c) */
++	kpp_takeover();
++
+ 	acpi_table_upgrade();
+ 
+ 	/* Parse the ACPI tables for possible boot-time configuration */
+diff --git a/arch/arm64/mm/context.c b/arch/arm64/mm/context.c
+index 0f4a28b..c237a5e 100644
+--- a/arch/arm64/mm/context.c
++++ b/arch/arm64/mm/context.c
+@@ -348,7 +348,6 @@ asmlinkage void post_ttbr_update_workaround(void)
+ 
+ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
+ {
+-	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+ 	unsigned long asid = ASID(mm);
+ 	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+ 
+@@ -356,16 +355,13 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
+ 	if (system_supports_cnp() && asid)
+ 		ttbr0 |= TTBRx_EL1_CnP;
+ 
+-	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
+-	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
+-		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+-
+-	/* Set ASID in TTBR1 since TCR.A1 is set */
+-	ttbr1 &= ~TTBRx_EL1_ASID_MASK;
+-	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
++	/*
++	 * HomePod: TCR.A1 = 0, so the ASID goes in TTBR0, written together with
++	 * the new table in one go. TTBR1_EL1 is never touched: XNU's EL3 monitor
++	 * compares it with the value it locked (arch/arm64/kernel/kpp.c).
++	 */
++	ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+ 
+-	cpu_set_reserved_ttbr0_nosync();
+-	write_sysreg(ttbr1, ttbr1_el1);
+ 	write_sysreg(ttbr0, ttbr0_el1);
+ 	isb();
+ 	post_ttbr_update_workaround();
+diff --git a/arch/arm64/mm/proc.S b/arch/arm64/mm/proc.S
+index 12aacc7..812a2fc 100644
+--- a/arch/arm64/mm/proc.S
++++ b/arch/arm64/mm/proc.S
+@@ -76,7 +76,19 @@
+ 	 MAIR_ATTRIDX(MAIR_ATTR_DEVICE_nGnRE, MT_DEVICE_nGnRE) |	\
+ 	 MAIR_ATTRIDX(MAIR_ATTR_NORMAL_NC, MT_NORMAL_NC) |		\
+ 	 MAIR_ATTRIDX(MAIR_ATTR_NORMAL, MT_NORMAL) |			\
+-	 MAIR_ATTRIDX(MAIR_ATTR_NORMAL, MT_NORMAL_TAGGED))
++	 MAIR_ATTRIDX(MAIR_ATTR_HOMEPOD_IDX1, MT_NORMAL_TAGGED))
++
++/*
++ * HomePod (kpp.c): XNU's slots in the shared root table carry XNU's attribute
++ * indices. XNU's index 1 is Normal Non-cacheable (write-combined device and
++ * PCIe mappings); as Linux's default Normal WB they could be speculated into.
++ * Linux uses index 1 only for PROT_MTE, which this CPU does not have.
++ */
++#ifdef CONFIG_ARM64_MTE
++#define MAIR_ATTR_HOMEPOD_IDX1	MAIR_ATTR_NORMAL
++#else
++#define MAIR_ATTR_HOMEPOD_IDX1	MAIR_ATTR_NORMAL_NC
++#endif
+ 
+ #ifdef CONFIG_CPU_PM
+ /**
+@@ -491,7 +503,8 @@ SYM_FUNC_START(__cpu_setup)
+ 	tlbi	vmalle1				// Invalidate local TLB
+ 	dsb	nsh
+ 
+-	msr	cpacr_el1, xzr			// Reset cpacr_el1
++	/* HomePod: no CPACR_EL1 access here -- XNU's EL3 monitor (KPP) punishes
++	   anything but `msr cpacr_el1, x0`; see arch/arm64/kernel/kpp.c */
+ 	mov	x1, MDSCR_EL1_TDCC		// Reset mdscr_el1 and disable
+ 	msr	mdscr_el1, x1			// access to the DCC from EL0
+ 	reset_pmuserenr_el0 x1			// Disable PMU access from EL0
+@@ -507,7 +520,8 @@ SYM_FUNC_START(__cpu_setup)
+ 	mov_q	mair, MAIR_EL1_SET
+ 	mov_q	tcr, TCR_T0SZ(IDMAP_VA_BITS) | TCR_T1SZ(VA_BITS_MIN) | TCR_CACHE_FLAGS | \
+ 		     TCR_SHARED | TCR_TG_FLAGS | TCR_KASLR_FLAGS | TCR_EL1_AS | \
+-		     TCR_EL1_TBI0 | TCR_EL1_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
++		     TCR_EL1_TBI0 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
++	/* HomePod: TCR.A1 = 0, ASID in TTBR0: TTBR1_EL1 must keep XNU's value (kpp.c) */
+ 	mov	tcr2, xzr
+ 
+ 	tcr_clear_errata_bits tcr, x9, x5

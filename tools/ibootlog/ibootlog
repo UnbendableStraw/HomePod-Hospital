@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""ibootlog - make a 1st-gen HomePod's RELEASE iBoot serial console readable.
+
+A shipped HomePod's UART log is mostly opaque, because RELEASE builds of
+SecureROM/LLB/iBoot strip their log message strings and print this instead:
+
+    7ab90c923dae682:316
+
+This filter rewrites those lines with everything that is known about them and
+passes every other byte through untouched.
+
+    ibootlog capture.log                     # annotate a saved capture
+    ibootlog -f /dev/cu.usbserial-0001       # follow a live serial device
+    screen -L ... ; ibootlog -F screenlog.0  # follow a growing capture file
+    cat capture.log | ibootlog               # or just pipe it
+    ibootlog --explain                       # what the scheme is, and the limits
+    ibootlog --summary capture.log           # one report instead of a stream
+    ibootlog --unknown capture.log           # only lines we could NOT place
+
+Design rules, because this is a debugging tool:
+  * a line is NEVER dropped and NEVER replaced - the raw text always stays,
+    the annotation is appended after it;
+  * a tag we cannot place still gets a stable short label, so it can be
+    recognised and compared between two boots;
+  * nothing is guessed.  Every annotation says where it came from:
+       [table]    a call site found in a decrypted image we analysed
+       [file]     the source FILE id is known, that exact line is not
+       [context]  what this tag reliably sits next to in real captures
+       [?]        not placed at all
+
+Data files it reads (all beside this script unless overridden):
+    tagtable.json   file id -> source lines, per image   (--table)
+    context.json    capture-derived co-occurrence notes  (--context)
+    tables/*.tags.tsv  the same table in the app's TSV format
+The tables are regenerated with gen_tagtable.py (needs a decrypted image that
+you supply) and extended with gen_context.py (needs real captures).
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import collections
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# iBoot prints the tag with "%llx", so between 12 and 16 lower-case hex digits,
+# a colon, then decimal digits, with no word character either side.  Anything
+# wider than 15 digits cannot be a 60-bit tag and is flagged as such.
+TAG_RE = re.compile(r'(?<![0-9A-Za-z_])([0-9a-f]{12,16}):(\d+)(?![0-9A-Za-z_])')
+
+EXPLAIN = """\
+HOW THE OBFUSCATION WORKS  (recovered from iBoot-5540.140.12, b238a / T7000)
+
+In a DEBUG build, iBoot's logging looks like dprintf(..., "some message").  In
+a RELEASE build the message string is gone and the call emits two numbers
+instead, rendered by one of three format strings that are still in the image:
+
+    "%llx:%d\\n"           -> printf()           an ordinary log line
+    "%llx:%d"              -> panic(prefix, ...) a fatal panic
+    "ASSERT (%llx:%d)\\n"   -> an assertion
+
+  * the number AFTER the colon is the __LINE__ of the call;
+  * the hex number BEFORE it is a 64-bit compile-time constant that identifies
+    the SOURCE FILE (one per translation unit).  In every image examined the
+    top nibble is zero, so it is 60 bits wide in practice - 15 hex digits.
+
+The pair is handed to printf as an AArch64 varargs block in the caller's own
+frame (on Apple's arm64 ABI variadic arguments always go on the stack), which
+is why you see `stp x9, x8, [sp]` right before the call.  Four code shapes
+produce it, and all four are enumerable, so the set of tag:line pairs a given
+image can ever print is a finite, complete list:
+
+   per-TU "stp thunk"        per-TU "ret thunk"      fully inlined
+     movz x9, #imm16           movz x9, #imm16         movz x20, #imm16
+     movk x9, #imm16, lsl 16   movk x9, ...            movk x20, ...
+     movk x9, #imm16, lsl 32   movk x9, ...            movk x20, ...
+     movk x9, #imm16, lsl 48   movk x9, ...            movk x20, ...
+     stp  x9, x8, [sp, #off]   ret                     mov  w8, #LINE
+     ret                     (caller keeps the id in   stp  x20, x8, [sp]
+   call site:                 a callee-saved register   adr  x0, fmt
+     mov w8, #LINE            and prints many lines     bl   printf
+     bl  thunk                from it)
+     adr x0, fmt            and a fourth: two separate `str`s into the
+     bl  printf             varargs slots with the format pointer hoisted
+                            into a register.
+
+VERIFIED
+  * the id is a compile-time literal, one per source file, 60 bits wide;
+  * it is IDENTICAL for the same file across different iBoot versions and
+    across LLB / iBSS / iBEC / iBoot, so it is derived from something stable -
+    almost certainly the source file path;
+  * consecutive line numbers from one id (e.g. :237 then :238) are two
+    adjacent print statements in one file, which is what you would expect.
+
+NOT RECOVERED - the function that turns a path into the id
+  There is no ground-truth (path, id) pair to solve against: the only iBoot
+  source path left anywhere in the image is "platform/t7000/init.c", and the
+  function that prints it keeps its __FILE__ string instead of being
+  obfuscated, so it has no id to match.  Tried against the full id set and
+  failed: FNV-1 and FNV-1a (three offset bases), CRC64-ECMA, CRC64-ISO, djb2,
+  djb2-xor, sdbm, Murmur64A, xxHash64, XXH3-64, SipHash-2-4 (zero key), and
+  every 8-byte window of MD5 / SHA-1 / SHA-256 / SHA-512, each masked to 60
+  bits three ways, over a dozen spellings of that path.  A packed-character
+  encoding was also ruled out (all 32 and all 64 symbols occur at roughly
+  equal frequency under 5-bit and 6-bit splits, i.e. the value is a hash, not
+  a name).
+
+  SO: THIS TOOL NEVER PRINTS A FILENAME.  It tells you which file id and line
+  a message came from, which call sites in the image can produce it, and what
+  the line reliably appears next to.  It does not invent source paths.
+
+HOW GOOD IS IT
+  Measured against two real captures from a b238a pod on audioOS 13.4.8
+  (iBoot-5540.140.12):
+    normal boot (LLB + iBoot)  31 tag lines: 100% placed to a known file id,
+                               80% to an exact source line.
+    DFU/restore boot           65 tag lines: 83% to a known file id, 28% to an
+                               exact line - the rest come from iBSS/iBEC and
+                               the restore ramdisk, images not analysed here.
+  Within the two images analysed, 95% of all tag-emitting call sites resolved
+  (446/479 in iBoot, 200/212 in LLB).
+
+A TAGGED LINE IS NOT A FAULT.  A perfectly healthy boot prints dozens.  Only
+the "panic"/"assert" kinds are fatal, and those are marked.
+"""
+
+
+def load_json(path, what):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        print('ibootlog: no %s at %s - carrying on without it'
+              % (what, path), file=sys.stderr)
+    except (ValueError, OSError) as e:
+        print('ibootlog: could not read %s (%s) - carrying on without it'
+              % (path, e), file=sys.stderr)
+    return None
+
+
+class Table:
+    """Everything known about tags, from the static table and the context layer."""
+
+    def __init__(self, table=None, context=None):
+        self.images = {}
+        self.files = {}
+        self.context = {}
+        if table:
+            self.images = table.get('images', {})
+            self.files = table.get('files', {})
+        if context:
+            self.context = context.get('annotations', {})
+    @staticmethod
+    def short_label(tag):
+        """A short, stable, table-independent handle for a source file, so even
+        an unplaceable tag is something you can name and compare across boots.
+        Same form the app's UART Console uses."""
+        return 'id ' + tag[:7]
+
+    @staticmethod
+    def norm(tag):
+        try:
+            return '%015x' % int(tag, 16)
+        except ValueError:
+            return None
+
+    def describe(self, tag_text, line):
+        """-> (annotation string, state) for one tag:line."""
+        tag = self.norm(tag_text)
+        if tag is None:
+            return None, 'bad'
+        too_wide = len(tag_text.lstrip('0')) > 15 or int(tag_text, 16) >> 60
+        entry = self.files.get(tag)
+        bits = []
+        state = 'unknown'
+
+        if too_wide:
+            return ('[?] not an iBoot tag: wider than 60 bits, so this is '
+                    'another component\'s output or coincidental hex'), 'notatag'
+
+        if entry:
+            hit_images = [im for im, lines in entry['lines'].items() if line in lines]
+            if hit_images:
+                state = 'exact'
+                kind = entry.get('kind', {}).get(str(line), 'log')
+                bits.append('[table] %s line %d in %s%s'
+                            % (self.short_label(tag), line, '+'.join(sorted(hit_images)),
+                               {'panic': '  *** PANIC - this one is fatal ***',
+                                'assert': '  *** ASSERTION FAILED ***'}.get(kind, '')))
+            else:
+                state = 'file'
+                where = '+'.join(sorted(entry['lines']))
+                near = []
+                for lines in entry['lines'].values():
+                    near += [l for l in lines if abs(l - line) <= 12]
+                bits.append('[file] %s is a source file in %s, but line %d is not '
+                            'among its %d known call sites%s'
+                            % (self.short_label(tag), where, line,
+                               sum(len(v) for v in entry['lines'].values()),
+                               ' (nearest known: %s)' % ', '.join(str(n) for n in sorted(set(near)))
+                               if near else ''))
+        else:
+            bits.append('[?] file id %s is in no image analysed here '
+                        '(iBSS/iBEC and the restore ramdisk are not covered)' % tag)
+
+        ctx = self.context.get('%s:%d' % (tag, line)) or self.context.get('%016x:%d' % (int(tag, 16), line))
+        if ctx:
+            notes = []
+            if 'always_preceded_by' in ctx:
+                notes.append('nearest text above it is always %r (%dx)'
+                             % (ctx['always_preceded_by']['text'][:70],
+                                ctx['always_preceded_by']['support']))
+            if 'always_followed_by' in ctx:
+                notes.append('nearest text below it is always %r (%dx)'
+                             % (ctx['always_followed_by']['text'][:70],
+                                ctx['always_followed_by']['support']))
+            if ctx.get('emitted_consecutively'):
+                notes.append('often printed twice in a row')
+            if ctx.get('phases'):
+                notes.append('seen in: ' + ', '.join(ctx['phases']))
+            if notes:
+                bits.append('[context, INFERRED] ' + '; '.join(notes))
+        return '  '.join(bits), state
+
+
+def annotate_line(text, table, args, stats):
+    """Return the text to print for one input line. The raw text is never altered."""
+    out = text
+    notes = []
+    for m in TAG_RE.finditer(text):
+        ann, state = table.describe(m.group(1), int(m.group(2)))
+        stats[state] += 1
+        if ann:
+            notes.append('%s:%s  %s' % (m.group(1), m.group(2), ann))
+    if not notes:
+        stats['plain'] += 1
+        return None if args.unknown else out
+    if args.unknown and all(not n.startswith(n.split('  ', 1)[0] + '  [?]')
+                            and '[?]' not in n and '[file]' not in n for n in notes):
+        return None
+    if args.quiet_raw:
+        return '\n'.join(notes)
+    if len(notes) == 1 and TAG_RE.fullmatch(text.strip()):
+        # the whole line is one tag: keep it, append the meaning
+        return '%s    %s' % (text, notes[0].split('  ', 1)[1])
+    return out + '\n' + '\n'.join('        ' + n for n in notes)
+
+
+def stream_lines(fh):
+    """Split a UART capture into lines without Python's newline translation.
+
+    `screen` logs a HomePod as "\r\r\n", which universal-newline mode turns
+    into an extra blank line after every real one. Reading with newline='' and
+    splitting on \n ourselves keeps the stream exactly as it came off the wire.
+    """
+    buf = ''
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while '\n' in buf:
+            line, buf = buf.split('\n', 1)
+            yield line.rstrip('\r')
+    if buf:
+        yield buf.rstrip('\r')
+
+
+def follow(path, from_start):
+    """tail -f that survives a truncated/rotated screenlog."""
+    fh = open(path, 'r', errors='replace', newline='')
+    if not from_start:
+        fh.seek(0, os.SEEK_END)
+    buf = ''
+    inode = os.fstat(fh.fileno()).st_ino
+    while True:
+        chunk = fh.read(65536)
+        if chunk:
+            buf += chunk
+            while '\n' in buf:
+                line, buf = buf.split('\n', 1)
+                yield line.rstrip('\r')
+            continue
+        time.sleep(0.15)
+        try:
+            if os.stat(path).st_ino != inode or os.stat(path).st_size < fh.tell():
+                fh.close()
+                fh = open(path, 'r', errors='replace', newline='')
+                inode = os.fstat(fh.fileno()).st_ino
+        except OSError:
+            pass
+
+
+def follow_serial(path, baud):
+    """Read a live serial device. Uses pyserial when present, raw read otherwise."""
+    try:
+        import serial  # type: ignore
+        port = serial.Serial(path, baud, timeout=0.2)
+        print('ibootlog: reading %s at %d baud (pyserial)' % (path, baud), file=sys.stderr)
+        buf = b''
+        while True:
+            b = port.read(4096)
+            if b:
+                buf += b
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    yield line.rstrip(b'\r').decode('utf-8', 'replace')
+    except ImportError:
+        print('ibootlog: pyserial not installed; reading %s as a plain character '
+              'device. Set the baud rate first, e.g.\n'
+              '    stty -f %s %d raw\n'
+              '(or `pip install pyserial` and run this again)'
+              % (path, path, baud), file=sys.stderr)
+        with open(path, 'rb', buffering=0) as fh:
+            buf = b''
+            while True:
+                b = fh.read(4096)
+                if not b:
+                    time.sleep(0.1)
+                    continue
+                buf += b
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    yield line.rstrip(b'\r').decode('utf-8', 'replace')
+
+
+def summarise(lines, table):
+    seen = collections.OrderedDict()
+    total = 0
+    for text in lines:
+        for m in TAG_RE.finditer(text):
+            total += 1
+            key = '%s:%s' % (Table.norm(m.group(1)) or m.group(1), m.group(2))
+            seen.setdefault(key, {'n': 0, 'raw': '%s:%s' % (m.group(1), m.group(2))})
+            seen[key]['n'] += 1
+    counts = collections.Counter()
+    rows = []
+    for key, info in seen.items():
+        tag, line = key.rsplit(':', 1)
+        ann, state = table.describe(tag, int(line))
+        counts[state] += 1
+        rows.append((info['raw'], info['n'], state, ann))
+    print('%d tagged lines, %d distinct' % (total, len(seen)))
+    if total:
+        print('  exact source line: %d   file id only: %d   unplaced: %d   not a tag: %d'
+              % (counts['exact'], counts['file'], counts['unknown'], counts['notatag']))
+    print()
+    for raw, n, state, ann in rows:
+        print('%-20s %s%s' % (raw, ('x%d  ' % n) if n > 1 else '', ann))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog='ibootlog', add_help=True,
+        description='Annotate the opaque <fileid>:<line> lines in a HomePod '
+                    'RELEASE iBoot/LLB serial log. Plain text passes through '
+                    'untouched; nothing is ever dropped.',
+        epilog='Run --explain for the recovered scheme and its honest limits.')
+    ap.add_argument('files', nargs='*', help='captures to read; none or "-" means stdin')
+    ap.add_argument('-f', '--serial', metavar='DEV',
+                    help='read a live serial device, e.g. /dev/cu.usbserial-0001')
+    ap.add_argument('--baud', type=int, default=115200, help='serial baud rate (default 115200)')
+    ap.add_argument('-F', '--follow', metavar='FILE',
+                    help='follow a growing capture file (screen/minicom log)')
+    ap.add_argument('--from-start', action='store_true',
+                    help='with --follow, start at the beginning of the file')
+    ap.add_argument('--table', default=os.path.join(HERE, 'tagtable.json'),
+                    help='tag table JSON (default: tagtable.json beside this script)')
+    ap.add_argument('--context', default=os.path.join(HERE, 'context.json'),
+                    help='context annotation JSON')
+    ap.add_argument('--summary', action='store_true',
+                    help='one report of every distinct tag instead of a live stream')
+    ap.add_argument('--unknown', action='store_true',
+                    help='print only the tag lines that could not be placed exactly')
+    ap.add_argument('--quiet-raw', action='store_true',
+                    help='print only the annotations, not the raw lines '
+                         '(NOT recommended while debugging)')
+    ap.add_argument('--explain', action='store_true', help='explain the scheme and exit')
+    args = ap.parse_args()
+
+    if args.explain:
+        sys.stdout.write(EXPLAIN)
+        return 0
+
+    table = Table(load_json(args.table, 'tag table'),
+                  load_json(args.context, 'context notes'))
+    if not table.files:
+        print('ibootlog: running with an EMPTY table - raw lines will pass through '
+              'and every tag will be reported as unplaced.', file=sys.stderr)
+
+    if args.serial:
+        source = follow_serial(args.serial, args.baud)
+    elif args.follow:
+        source = follow(args.follow, args.from_start)
+    elif args.files and args.files != ['-']:
+        def chain():
+            for p in args.files:
+                with open(p, 'r', errors='replace', newline='') as fh:
+                    for line in stream_lines(fh):
+                        yield line
+        source = chain()
+    else:
+        try:
+            sys.stdin.reconfigure(newline='', errors='replace')
+        except Exception:
+            pass
+        source = stream_lines(sys.stdin)
+
+    if args.summary:
+        return summarise(source, table)
+
+    stats = collections.Counter()
+    try:
+        for text in source:
+            out = annotate_line(text, table, args, stats)
+            if out is not None:
+                print(out, flush=True)
+    except KeyboardInterrupt:
+        pass
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return 0
+    tagged = stats['exact'] + stats['file'] + stats['unknown'] + stats['notatag']
+    if tagged:
+        print('ibootlog: %d tagged lines - %d exact, %d file-id only, %d unplaced, '
+              '%d not a tag' % (tagged, stats['exact'], stats['file'],
+                                stats['unknown'], stats['notatag']), file=sys.stderr)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

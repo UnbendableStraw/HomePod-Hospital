@@ -15,7 +15,12 @@ public enum SupportReport {
         if let d = device {
             s += "Device: \(d.mode.displayName), \(d.portLabel), \(d.speedDescription)\n"
             if let ib = d.iboot {
-                s += "  CPID: \(ib.cpid.map { String(format: "0x%X", $0) } ?? "?")  BDID: \(ib.bdid.map { String(format: "0x%X", $0) } ?? "?")  SRTG: \(ib.srtg ?? "?")  PWND: \(ib.pwnd ?? "no")\n"
+                s += "  CPID: \(ib.cpid.map { String(format: "0x%X", $0) } ?? "?")  BDID: \(ib.bdid.map { String(format: "0x%X", $0) } ?? "?")  CPFM: \(ib.cpfm.map { String(format: "%02X", $0) } ?? "?")  SRTG: \(ib.srtg ?? "?")  PWND: \(ib.pwnd ?? "no")\n"
+                // The reading, not just the raw fields: CPFM and a missing
+                // SRTG are the two that change what the answer should be.
+                let banner = ib.bannerReport
+                s += "  Banner: \(banner.headline)\n"
+                for warning in banner.warnings { s += "  ! \(warning)\n" }
             }
         }
         if let snap = snapshot {

@@ -1,0 +1,6 @@
+# C-R652: 3-level, 39-bit kernel VA. The kernel root table is XNU's root page (kpp.c); with
+# VA_BITS=48 Linux reads it as L0 and walks XNU's slots one level off (L3 page descriptors read
+# as table pointers, e.g. into PCIe ECAM -> job 2182's L2C SError). With 39 bits both kernels
+# read it as L1, so XNU's slots mean the same thing to both.
+# CONFIG_ARM64_VA_BITS_48 is not set
+CONFIG_ARM64_VA_BITS_39=y

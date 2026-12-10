@@ -156,34 +156,114 @@ public final class IPSWBuilder: @unchecked Sendable {
     }
 
     // MARK: - Steps
+    //
+    // The pieces that don't depend on which script runs live in `BuildSteps`
+    // below, so IPSWBuilder13 (the 13.4.8 recipe) uses the very same code for
+    // downloads, the mini donor and the privileged run.
 
     private func checkCancelled() throws { if cancelled { throw DownloadError.cancelled } }
 
     private func smallDownload(_ url: URL, to dest: URL) async throws {
-        let (data, resp) = try await URLSession.shared.data(from: url)
-        if let http = resp as? HTTPURLResponse, http.statusCode != 200 { throw DownloadError.http(http.statusCode) }
-        try data.write(to: dest, options: .atomic)
+        try await BuildSteps.smallDownload(url, to: dest)
     }
 
-    private func isCompleteZip(_ url: URL) async -> Bool {
-        guard FileManager.default.fileExists(atPath: url.path) else { return false }
-        return (try? await ZipDirectory.read(from: LocalFileSource(url: url))) != nil
-    }
+    private func isCompleteZip(_ url: URL) async -> Bool { await BuildSteps.isCompleteZip(url) }
 
     private func zipContainsBuild(_ url: URL, build: String) async -> Bool {
-        guard let dir = try? await ZipDirectory.read(from: LocalFileSource(url: url)) else { return false }
-        return dir.entries.contains { $0.name.hasSuffix("/\(build)") && !$0.name.hasPrefix("__MACOSX") }
+        await BuildSteps.zipContainsBuild(url, build: build)
     }
 
     /// Copies BuildManifest.plist and the "Customer Erase Install" restore
     /// ramdisk out of the remote Apple TV IPSW into a small local zip.
     func buildMiniDonor(from url: URL, to dest: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
+        try await BuildSteps.buildMiniDonor(from: url, to: dest, checkCancelled: { [self] in try self.checkCancelled() },
+                                            progress: progress)
+    }
+
+    /// Same selection makeipsw.sh does: the identity whose Variant is
+    /// "Customer Erase Install (IPSW)" → Manifest.RestoreRamDisk.Info.Path
+    public static func donorRamdiskPath(_ manifest: Data) -> String? {
+        guard let plist = try? PropertyListSerialization.propertyList(from: manifest, format: nil) as? [String: Any],
+              let ids = plist["BuildIdentities"] as? [[String: Any]] else { return nil }
+        for id in ids {
+            let variant = (id["Info"] as? [String: Any])?["Variant"] as? String ?? ""
+            if variant.contains("Customer Erase Install (IPSW)") {
+                return (((id["Manifest"] as? [String: Any])?["RestoreRamDisk"] as? [String: Any])?["Info"] as? [String: Any])?["Path"] as? String
+            }
+        }
+        return nil
+    }
+
+    private func runMakeIPSW(script: URL, ota: URL, donor: URL, output: URL, keys: URL?, log: URL, work: URL,
+                             update: @escaping @Sendable (Update) -> Void) async throws {
+        let exitFile = work.appendingPathComponent("exitcode")
+        let runScript = work.appendingPathComponent("run-build.sh")
+        try Self.makeRunScript(script: script, ota: ota, donor: donor, output: output, keys: keys,
+                               log: log, exitFile: exitFile, uid: getuid(), gid: getgid())
+            .write(to: runScript, atomically: true, encoding: .utf8)
+        let prompt = "HomePod Hospital needs your password to build the firmware. (makeipsw.sh creates and mounts disk images.)"
+        try await BuildSteps.runPrivileged(runScript: runScript, prompt: prompt, log: log, exitFile: exitFile,
+                                           output: output, register: { self.runner = $0 }, update: update)
+    }
+
+    static func makeRunScript(script: URL, ota: URL, donor: URL, output: URL, keys: URL?, log: URL, exitFile: URL, uid: uid_t, gid: gid_t) -> String {
+        var args = [ota.path, donor.path, output.path]
+        if let keys { args.append(keys.path) }
+        return BuildSteps.runScriptText(comment: "Runs tihmstar's makeipsw.sh as root.",
+                                        script: script, arguments: args, environment: [:],
+                                        log: log, exitFile: exitFile, output: output, uid: uid, gid: gid)
+    }
+
+    static func stamp() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        return f.string(from: Date())
+    }
+}
+
+/// The steps an .ipsw build needs whichever script does the building:
+/// a small download, "is this zip complete", the mini donor copied out of
+/// the remote Apple TV IPSW, and running a generated script as root while
+/// following its log. Shared by IPSWBuilder (makeipsw.sh, 14.x and up) and
+/// IPSWBuilder13 (makeipsw13.sh, 13.4.8). Internal: each builder keeps its
+/// own public API.
+enum BuildSteps {
+    static func smallDownload(_ url: URL, to dest: URL) async throws {
+        let (data, resp) = try await URLSession.shared.data(from: url)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 { throw DownloadError.http(http.statusCode) }
+        try data.write(to: dest, options: .atomic)
+    }
+
+    static func isCompleteZip(_ url: URL) async -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        return (try? await ZipDirectory.read(from: LocalFileSource(url: url))) != nil
+    }
+
+    /// Whether a firmware keys zip has an entry for `build` — the layout is
+    /// `firmware/<product>/<chip>/<build>` (firmware_keys.zip and the private
+    /// firmware_keys_17M61.zip alike).
+    static func zipContainsBuild(_ url: URL, build: String) async -> Bool {
+        guard let dir = try? await ZipDirectory.read(from: LocalFileSource(url: url)) else { return false }
+        return dir.entries.contains { $0.name.hasSuffix("/\(build)") && !$0.name.hasPrefix("__MACOSX") }
+    }
+
+    /// Copies BuildManifest.plist and the "Customer Erase Install" restore
+    /// ramdisk out of the remote Apple TV IPSW into a small local zip — the
+    /// only two entries makeipsw.sh and makeipsw13.sh read from the donor
+    /// (`unzip -o donor BuildManifest.plist`, then the ramdisk path from it).
+    /// `manifestCheck` runs on the manifest before the ramdisk is fetched, so
+    /// a wrong donor is refused after ~1 MB rather than after ~100.
+    static func buildMiniDonor(from url: URL, to dest: URL,
+                               checkCancelled: @escaping @Sendable () throws -> Void,
+                               manifestCheck: ((Data) throws -> Void)? = nil,
+                               progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         let src = HTTPRangeSource(url: url)
         let dir = try await ZipDirectory.read(from: src)
         guard let bm = dir.entry(named: "BuildManifest.plist") else { throw ZipError.entryNotFound("BuildManifest.plist") }
         let manifest = try await ZipDirectory.contents(of: bm, in: src)
-        guard let ramdiskPath = Self.donorRamdiskPath(manifest), let rd = dir.entry(named: ramdiskPath) else {
-            throw Failure.donorRamdiskNotFound
+        try manifestCheck?(manifest)
+        guard let ramdiskPath = IPSWBuilder.donorRamdiskPath(manifest), let rd = dir.entry(named: ramdiskPath) else {
+            throw IPSWBuilder.Failure.donorRamdiskNotFound
         }
         let total = Int64(bm.compressedSize + rd.compressedSize)
         let partial = dest.appendingPathExtension("partial")
@@ -195,7 +275,7 @@ public final class IPSWBuilder: @unchecked Sendable {
                 var pos: UInt64 = 0
                 let chunk: UInt64 = 8 * 1024 * 1024
                 while pos < entry.compressedSize {
-                    try self.checkCancelled()
+                    try checkCancelled()
                     let len = Int(min(chunk, entry.compressedSize - pos))
                     var data = Data()
                     var attempt = 0
@@ -216,36 +296,34 @@ public final class IPSWBuilder: @unchecked Sendable {
         try FileManager.default.moveItem(at: partial, to: dest)
     }
 
-    /// Same selection makeipsw.sh does: the identity whose Variant is
-    /// "Customer Erase Install (IPSW)" → Manifest.RestoreRamDisk.Info.Path
-    public static func donorRamdiskPath(_ manifest: Data) -> String? {
-        guard let plist = try? PropertyListSerialization.propertyList(from: manifest, format: nil) as? [String: Any],
-              let ids = plist["BuildIdentities"] as? [[String: Any]] else { return nil }
-        for id in ids {
-            let variant = (id["Info"] as? [String: Any])?["Variant"] as? String ?? ""
-            if variant.contains("Customer Erase Install (IPSW)") {
-                return (((id["Manifest"] as? [String: Any])?["RestoreRamDisk"] as? [String: Any])?["Info"] as? [String: Any])?["Path"] as? String
-            }
+    /// Reads BuildManifest.plist out of a local zip (an OTA keeps it under
+    /// `AssetData/boot/`, an IPSW at the top level).
+    static func manifest(inZip url: URL) async throws -> Data {
+        let src = LocalFileSource(url: url)
+        let dir = try await ZipDirectory.read(from: src)
+        guard let entry = dir.entry(named: "BuildManifest.plist")
+                ?? dir.entry(named: "AssetData/boot/BuildManifest.plist")
+                ?? dir.entries.first(where: { $0.name.hasSuffix("/BuildManifest.plist") }) else {
+            throw ZipError.entryNotFound("BuildManifest.plist")
         }
-        return nil
+        return try await ZipDirectory.contents(of: entry, in: src)
     }
 
-    private func runMakeIPSW(script: URL, ota: URL, donor: URL, output: URL, keys: URL?, log: URL, work: URL,
-                             update: @escaping @Sendable (Update) -> Void) async throws {
+    /// Runs `runScript` as root through osascript's administrator prompt and
+    /// follows `log` while it runs, reporting each line as a `.building`
+    /// update. The script must write its exit status to `exitFile` and its
+    /// result to `output`; anything else is a `buildFailed` with the log's
+    /// last lines.
+    static func runPrivileged(runScript: URL, prompt: String, log: URL, exitFile: URL, output: URL,
+                              register: (ProcessRunner) -> Void,
+                              update: @escaping @Sendable (IPSWBuilder.Update) -> Void) async throws {
         let fm = FileManager.default
-        let exitFile = work.appendingPathComponent("exitcode")
         try? fm.removeItem(at: exitFile)
         _ = fm.createFile(atPath: log.path, contents: nil)
 
-        let runScript = work.appendingPathComponent("run-build.sh")
-        try Self.makeRunScript(script: script, ota: ota, donor: donor, output: output, keys: keys,
-                               log: log, exitFile: exitFile, uid: getuid(), gid: getgid())
-            .write(to: runScript, atomically: true, encoding: .utf8)
-
-        let prompt = "HomePod Hospital needs your password to build the firmware. (makeipsw.sh creates and mounts disk images.)"
         let apple = "do shell script \"/bin/bash \" & quoted form of \"\(runScript.path)\" with administrator privileges with prompt \"\(prompt)\""
         let r = ProcessRunner(executable: URL(fileURLWithPath: "/usr/bin/osascript"), arguments: ["-e", apple])
-        runner = r
+        register(r)
 
         // Follow the log while the privileged script runs.
         let tail = Task {
@@ -264,7 +342,7 @@ public final class IPSWBuilder: @unchecked Sendable {
                         pendingPartial = lines.removeLast()
                         for l in lines where !l.isEmpty {
                             progress.consume(l)
-                            update(Update(stage: .building, progress: progress.fraction, detail: progress.step, logLine: l))
+                            update(IPSWBuilder.Update(stage: .building, progress: progress.fraction, detail: progress.step, logLine: l))
                         }
                     }
                 }
@@ -275,26 +353,33 @@ public final class IPSWBuilder: @unchecked Sendable {
         try? await Task.sleep(nanoseconds: 600_000_000)
         tail.cancel()
 
-        if result.exitCode != 0 && result.output.contains("-128") { throw Failure.cancelledByUser }
+        if result.exitCode != 0 && result.output.contains("-128") { throw IPSWBuilder.Failure.cancelledByUser }
         let code = Int((try? String(contentsOf: exitFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? -1
         let ok = code == 0 && fm.fileExists(atPath: output.path)
         if !ok {
             let last = ((try? String(contentsOf: log, encoding: .utf8)) ?? result.output)
                 .split(separator: "\n").suffix(15).joined(separator: "\n")
-            throw Failure.buildFailed(code: code, lastLines: last)
+            throw IPSWBuilder.Failure.buildFailed(code: code, lastLines: last)
         }
     }
 
-    static func makeRunScript(script: URL, ota: URL, donor: URL, output: URL, keys: URL?, log: URL, exitFile: URL, uid: uid_t, gid: gid_t) -> String {
-        func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        var args = [q(ota.path), q(donor.path), q(output.path)]
-        if let keys { args.append(q(keys.path)) }
+    /// Single-quotes a path for bash.
+    static func quoted(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+    /// The wrapper bash that osascript runs as root: PATH with Homebrew, the
+    /// script with its arguments, exit code to a file, the ~10 GB temp folder
+    /// cleaned up, and the results chowned back to the user.
+    static func runScriptText(comment: String, script: URL, arguments: [String], environment: [String: String],
+                              log: URL, exitFile: URL, output: URL, uid: uid_t, gid: gid_t) -> String {
+        let q = quoted
+        let env = environment.keys.sorted().map { "export \($0)=\(q(environment[$0]!))" }.joined(separator: "\n")
         return """
         #!/bin/bash
-        # Generated by HomePod Hospital. Runs tihmstar's makeipsw.sh as root.
+        # Generated by HomePod Hospital. \(comment)
         export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
+        \(env)
         cd \(q(script.deletingLastPathComponent().path)) || exit 1
-        /bin/bash \(q(script.path)) \(args.joined(separator: " ")) > \(q(log.path)) 2>&1
+        /bin/bash \(q(script.path)) \(arguments.map(q).joined(separator: " ")) > \(q(log.path)) 2>&1
         code=$?
         echo "$code" > \(q(exitFile.path))
         # Clean up makeipsw's temp folder if it was left behind (it is ~10 GB).
@@ -303,12 +388,6 @@ public final class IPSWBuilder: @unchecked Sendable {
         chown \(uid):\(gid) \(q(output.path)) \(q(log.path)) \(q(exitFile.path)) 2>/dev/null
         exit 0
         """
-    }
-
-    static func stamp() -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyyMMdd-HHmmss"
-        return f.string(from: Date())
     }
 }
 

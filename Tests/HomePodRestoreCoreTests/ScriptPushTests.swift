@@ -184,8 +184,10 @@ final class ScriptPushTests: XCTestCase {
     }
 
     static let scripts = [
-        DiagScript(name: "hpdiag-accel", text: "#!/bin/sh\nexec hpdiag-sensors accel\n"),
-        DiagScript(name: "hpdiag-nand", text: "#!/bin/sh\nawk 'BEGIN{printf \"%d\\n\", 1}'\n"),
+        // Rule-abiding fragments (PATH first, no absent tools), so the push
+        // path's lint (RamdiskScriptLint, on by default) lets them through.
+        DiagScript(name: "hpdiag-accel", text: "#!/bin/sh\nPATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin; export PATH\nexec hpdiag-sensors accel\n"),
+        DiagScript(name: "hpdiag-nand", text: "#!/bin/sh\nPATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin; export PATH\nprintf '%d\\n' 1\n"),
     ]
 
     func testPushUsesTheDirectoryThePodReportsAndStampsIt() async {

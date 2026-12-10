@@ -1,0 +1,81 @@
+diff --git a/src/fb.c b/src/fb.c
+index 2b85d9a4..5edc0612 100644
+--- a/src/fb.c
++++ b/src/fb.c
+@@ -406,6 +406,22 @@ void fb_clear_direct(void)
+ void fb_init(bool clear)
+ {
+     void *custom_128, *custom_256;
++
++    /*
++     * Headless devices (e.g. HomePod, B238a): iBoot may hand over no
++     * framebuffer at all. Everything below assumes a non-zero geometry
++     * (logo placement underflows otherwise), so leave the fb console
++     * uninitialized; all other fb_* entry points check console.initialized.
++     */
++    if (!cur_boot_args.video.base || !cur_boot_args.video.width || !cur_boot_args.video.height ||
++        !cur_boot_args.video.stride) {
++        printf("fb init: no usable framebuffer (base=0x%lx %lux%lu), skipping\n",
++               (unsigned long)cur_boot_args.video.base, (unsigned long)cur_boot_args.video.width,
++               (unsigned long)cur_boot_args.video.height);
++        console.initialized = false;
++        return;
++    }
++
+     fb.hwptr = (void *)cur_boot_args.video.base;
+     fb.stride = cur_boot_args.video.stride / 4;
+     fb.width = cur_boot_args.video.width;
+--- a/src/smp.c
++++ b/src/smp.c
+@@ -344,6 +344,51 @@
+ 
+     /* The boot cpu id never changes once set */
+     if (boot_cpu_idx == -1) {
++        /*
++         * HomePod / B238a: identify the boot CPU by MPIDR_EL1, NOT by the ADT's
++         * "state" string.
++         *
++         * The ADT is written by iBoot and says cpu0.state = "running",
++         * cpu1.state = "waiting". That holds for a normal cold boot, but m1n1
++         * can be entered by a kexec out of a live XNU on either core, and the
++         * other core may already be DBGWRAP-halted. If m1n1 believes it is cpu0
++         * while actually executing on cpu1, the start loop below reaches cpu1 as
++         * a "secondary" and calls smp_start_cpu() on the core it is itself
++         * running on -- writing _vectors_start into our own RVBAR and then the
++         * CPU_START bit.
++         *
++         * Measured on hardware: that is NOT inert. It stops the core
++         * mid-instruction -- m1n1 died inside uart_putc having emitted a single
++         * character, immediately after "Found a kernel at %p".
++         *
++         * MPIDR_EL1 is authoritative about which core is executing, so match it
++         * against each cpu node's "reg". If nothing matches we fall through to
++         * the original ADT-state method below, so behaviour on a normal cold
++         * boot is unchanged.
++         */
++        u64 my_mpidr = mrs(MPIDR_EL1) & 0xFFFFFF;
++        for (int i = 0; i < MAX_CPUS; i++) {
++            int cpu_node = cpu_nodes[i];
++            if (!cpu_node)
++                continue;
++            u32 mpidr_reg;
++            if (ADT_GETPROP(adt, cpu_node, "reg", &mpidr_reg) < 0)
++                continue;
++            if ((mpidr_reg & 0xFFFFFF) == my_mpidr) {
++                boot_cpu_idx = i;
++                boot_cpu_mpidr = mrs(MPIDR_EL1);
++                if (in_el2())
++                    msr(TPIDR_EL2, boot_cpu_idx);
++                else
++                    msr(TPIDR_EL1, boot_cpu_idx);
++                printf("smp: boot CPU index %d, matched by MPIDR 0x%lx\n", boot_cpu_idx,
++                       (unsigned long)my_mpidr);
++                break;
++            }
++        }
++    }
++
++    if (boot_cpu_idx == -1) {
+         /* Figure out which CPU we are on by seeing which CPU is running */
+ 
+         /* This seems silly but it's what XNU does */

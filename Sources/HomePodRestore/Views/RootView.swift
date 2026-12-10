@@ -2,7 +2,7 @@ import SwiftUI
 import HomePodRestoreCore
 
 enum AppSection: String, CaseIterable, Identifiable, Hashable {
-    case restore, firmware, health, diags, nicotine, setup, help
+    case restore, firmware, health, diags, logs, nicotine, setup, help
     var id: String { rawValue }
 
     var title: String {
@@ -11,6 +11,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .firmware: return "Firmware"
         case .health: return "Health Check"
         case .diags: return "DIAGS Shell"
+        case .logs: return "Device Log"
         case .nicotine: return "Nicotine (Linux)"
         case .setup: return "Setup"
         case .help: return "Help & Credits"
@@ -23,6 +24,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .firmware: return "shippingbox"
         case .health: return "stethoscope"
         case .diags: return "terminal"
+        case .logs: return "doc.text.magnifyingglass"
         case .nicotine: return "homepod.fill"
         case .setup: return "wrench.and.screwdriver"
         case .help: return "questionmark.circle"
@@ -56,6 +58,7 @@ struct RootView: View {
                 case .firmware: FirmwareView()
                 case .health: HealthView()
                 case .diags: DiagsShellView()
+                case .logs: DeviceLogView()
                 case .nicotine: NicotineView()
                 case .setup: SetupView()
                 case .help: HelpView()

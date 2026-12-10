@@ -15,6 +15,7 @@ struct FirmwareView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     recommended
                     library
+                    TicketBankCard()
                     buildYourOwn
                 }
                 .padding(.horizontal, 24)
@@ -124,6 +125,8 @@ struct FirmwareView: View {
             Card {
                 Text("Make an .ipsw from Apple's own HomePod software using tihmstar's makeipsw.sh. The app downloads the HomePod update from Apple, just the parts it needs from the matching Apple TV HD firmware (about 100 MB instead of 5 GB), and the firmware keys — then builds it for you.")
                     .font(.callout)
+                Text("13.4.8 (17M61) uses a second, experimental recipe (makeipsw13) that needs a private keys file on this Mac — see the build sheet.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Text("Takes 20–40 minutes and about 25 GB of free space. Needs the builder tools from Setup.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack {
@@ -161,6 +164,8 @@ struct LibraryRow: View {
                 HStack {
                     Text(item.displayName).font(.headline)
                     SignedBadge(signed: model.isSigned(item.info.buildVersion))
+                    FirmwareCheckBadge(verification: model.firmwareCheck(item),
+                                       checking: model.isCheckingFirmware(item))
                 }
                 HStack(spacing: 6) {
                     Text(originText)
@@ -177,6 +182,23 @@ struct LibraryRow: View {
                     Text("This doesn't look like a makeipsw.sh build — a stock Apple file won't restore over USB.")
                         .font(.caption).foregroundStyle(.orange)
                 }
+                // Every object in here is compared with the digest Apple's own
+                // build manifest gives for it. A mismatch stops a restore
+                // before anything is sent, so say so here as well. The same
+                // for Apple's own file for another board (the 13.4.8 donor is
+                // j42dap and verifies perfectly): refused, and said.
+                if let check = model.firmwareCheck(item), check.verdict == .tampered || check.verdict == .wrongDevice {
+                    Text(check.summary)
+                        .font(.caption).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if let provenance = model.firmwareProvenanceText(item) {
+                    // Where the boot loaders come from, in a few words:
+                    // "stock", "patched DFU stages (ra1nsn0w)" — every
+                    // makeipsw build — or "modified". See FirmwareProvenance.
+                    Text(provenance)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .help(model.firmwareCheck(item)?.summary ?? "")
+                }
             }
             Spacer()
             Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: { Image(systemName: "magnifyingglass") }
@@ -186,6 +208,10 @@ struct LibraryRow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { model.selectedFirmwareID = item.id }
+        .task { model.checkFirmware(item) }
+        .contextMenu {
+            Button("Check against Apple's manifest again") { model.checkFirmware(item, force: true) }
+        }
         .confirmationDialog("Remove \(item.displayName)?", isPresented: $confirmDelete) {
             Button("Remove", role: .destructive) { model.remove(item) }
         } message: {
@@ -223,7 +249,8 @@ struct BuildFirmwareView: View {
             }
         }
         .padding(20)
-        .frame(width: 720, height: 560)
+        // Tall enough for the list plus the 13.4.8 recipe panel underneath.
+        .frame(width: 720, height: 640)
         .task { if model.releases.isEmpty { await model.loadReleases() } }
     }
 
@@ -231,8 +258,12 @@ struct BuildFirmwareView: View {
         model.releases.filter { showUnsigned || $0.isSigned }
     }
 
+    private var selectedRelease: BuildableRelease? { model.releases.first { $0.id == selected } }
+
     @ViewBuilder private var picker: some View {
         let missing = Tool.allCases.filter { t in t.isRequiredForBuild && model.tools.first { $0.tool == t }?.isInstalled != true }
+        let recipeStatus = model.makeipsw13Status()
+        let needsRecipe13 = selectedRelease?.recipe == .makeipsw13
         if !missing.isEmpty {
             Banner(icon: "wrench.and.screwdriver.fill",
                    text: "Install the builder tools first: \(missing.map(\.rawValue).joined(separator: ", ")).",
@@ -253,6 +284,7 @@ struct BuildFirmwareView: View {
                     Text("HomePod \(r.version)").font(.headline)
                     Text(r.build).font(.caption.monospaced()).foregroundStyle(.secondary)
                     SignedBadge(signed: r.isSigned)
+                    RecipeBadge(recipe: r.recipe)
                     Spacer()
                     if r.donor == nil {
                         Text("No Apple TV match").font(.caption).foregroundStyle(.orange)
@@ -261,21 +293,32 @@ struct BuildFirmwareView: View {
                 }
                 .tag(r.id)
             }
-            .frame(minHeight: 260)
+            .frame(minHeight: 220)
+        }
+        if needsRecipe13 {
+            Recipe13Panel(status: recipeStatus)
         }
         HStack {
             Text("Builds land in the Firmware list when done.").font(.caption).foregroundStyle(.secondary)
             Spacer()
             Button("Build") {
-                if let r = model.releases.first(where: { $0.id == selected }) { model.startBuild(r) }
+                guard let r = selectedRelease else { return }
+                // 13.x needs the other script; AppModel.startBuild may also
+                // dispatch on `recipe` once merged, this just doesn't rely on it.
+                if r.recipe == .makeipsw13 { model.startBuild13(r) } else { model.startBuild(r) }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(selected == nil || model.releases.first(where: { $0.id == selected })?.donor == nil || !missing.isEmpty)
+            .disabled(selected == nil || selectedRelease?.donor == nil || !missing.isEmpty
+                      || (needsRecipe13 && !recipeStatus.found))
         }
     }
 
     @ViewBuilder private func buildProgress(_ b: AppModel.BuildState) -> some View {
-        Text("HomePod \(b.release.version) (\(b.release.build))").font(.headline)
+        let recipe = b.release.recipe
+        HStack {
+            Text("HomePod \(b.release.version) (\(b.release.build))").font(.headline)
+            RecipeBadge(recipe: recipe)
+        }
         VStack(alignment: .leading, spacing: 6) {
             ForEach(IPSWBuilder.Stage.allCases.filter { $0 != .done }, id: \.self) { stage in
                 HStack {
@@ -288,7 +331,7 @@ struct BuildFirmwareView: View {
                     } else {
                         Image(systemName: "circle").foregroundStyle(.tertiary)
                     }
-                    Text(stage.title)
+                    Text(recipe == .makeipsw13 ? IPSWBuilder13.stageTitle(stage) : stage.title)
                 }
             }
         }
@@ -296,7 +339,7 @@ struct BuildFirmwareView: View {
             if let p = b.update.progress { ProgressView(value: p) } else { ProgressView().progressViewStyle(.linear) }
             Text(b.update.detail).font(.caption).foregroundStyle(.secondary)
             if b.update.stage == .building {
-                Text("macOS will ask for your password — makeipsw.sh needs it to create disk images.")
+                Text("macOS will ask for your password — \(recipe == .makeipsw13 ? "makeipsw13.sh" : "makeipsw.sh") needs it to create disk images.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -307,6 +350,13 @@ struct BuildFirmwareView: View {
         }
         if b.finished != nil {
             Label("Done! It's selected and ready to restore.", systemImage: "checkmark.seal.fill").foregroundStyle(.green)
+            if recipe == .makeipsw13 {
+                // R47.0 / R51.0: a 13.4.8 pod with network updated itself to
+                // 24K157 in 17 minutes. Said here, and again when the restore
+                // finishes (the lead hooks that one up; see INTEGRATION.md).
+                Banner(icon: "wifi.slash", text: IPSWBuilder13.researchNote, tint: .orange)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
         }
         if !b.log.isEmpty {
             DisclosureGroup("Build log") {
@@ -323,10 +373,79 @@ struct BuildFirmwareView: View {
         HStack {
             Spacer()
             if b.running {
-                Button("Cancel build", role: .destructive) { model.cancelBuild() }
+                Button("Cancel build", role: .destructive) {
+                    if recipe == .makeipsw13 { model.cancelBuild13() } else { model.cancelBuild() }
+                }
             } else {
                 Button("Build another") { model.clearBuild() }
             }
         }
+    }
+}
+
+/// Which script builds a release: makeipsw.sh for 14.x and up, the
+/// experimental makeipsw13 for 13.x.
+struct RecipeBadge: View {
+    let recipe: BuildRecipe
+
+    var body: some View {
+        switch recipe {
+        case .makeipsw:
+            Text(recipe.title)
+                .font(.caption).foregroundStyle(.secondary)
+                .help("Built with tihmstar's makeipsw.sh, downloaded at build time.")
+        case .makeipsw13:
+            Label(recipe.title, systemImage: "testtube.2")
+                .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                .help(IPSWBuilder13.experimentalNote)
+        }
+    }
+}
+
+/// The 13.4.8 recipe's status: experimental, where its private files are
+/// (or which are missing), and what hasn't been verified yet.
+struct Recipe13Panel: View {
+    @EnvironmentObject var model: AppModel
+    let status: MakeIPSW13Recipe.Status
+    @State private var showNotVerified = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Recipe: makeipsw13 — experimental; first verified restore 2026-11-25.", systemImage: "testtube.2")
+                .font(.callout.weight(.medium)).foregroundStyle(.orange)
+            Text(IPSWBuilder13.experimentalNote)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Image(systemName: status.found ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(status.found ? Color.green : Color.orange)
+                Text(status.line)
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Reveal") { model.revealMakeipsw13Folder() }
+                Button("Choose folder…") { model.chooseMakeipsw13Folder() }
+            }
+            .controlSize(.small)
+            if !status.found {
+                Text("The keys (\(MakeIPSW13Recipe.keysName)) are private and don't ship with the app. Put them in one of the folders above, or choose the folder you keep them in.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup("Not yet verified", isExpanded: $showNotVerified) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(IPSWBuilder13.notVerified, id: \.self) { item in
+                        Text("• " + item).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .font(.caption)
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

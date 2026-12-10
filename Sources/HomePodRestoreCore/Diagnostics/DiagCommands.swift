@@ -101,11 +101,20 @@ public enum DiagCommands {
     /// Printed by `scriptCheck` when it had to remount the ramdisk's root
     /// read-write to get a writable directory.
     public static let remountMarker = "HPDIAG_REMOUNT"
+    /// Printed by `scriptCheck` when it mounted a RAM-backed tmpfs on
+    /// `/private/var/tmp` to get a writable directory (R62.2: on the SSHRD
+    /// ramdisk the root is HFS read-only and `/private/var/tmp` exists but is
+    /// not writable; `/sbin/mount_tmpfs` is on the ramdisk, R56.2).
+    public static let tmpfsMarker = "HPDIAG_TMPFS"
+    /// Where the tmpfs goes when it is needed. Nothing on NAND is touched.
+    public static let tmpfsMountPoint = "/private/var/tmp"
 
     /// Prepares and inspects the pod. Prints, in this order:
     /// `HPDIAG_DIR <dir>` — the first of `pushDirectories` that could be
-    /// created and written to. If none can, the ramdisk's root (RAM only, not
-    /// NAND) is remounted read-write and they are tried once more;
+    /// created and written to. If none can, a RAM-backed tmpfs is mounted on
+    /// `/private/var/tmp` (`HPDIAG_TMPFS`); if that is not possible either, the
+    /// ramdisk's root (RAM only, not NAND) is remounted read-write
+    /// (`HPDIAG_REMOUNT`) and they are tried once more;
     /// `HPDIAG_HAVE <name>` for each script the ramdisk already carries
     /// (found on `basePath`, i.e. NOT counting earlier pushes);
     /// `HPDIAG_LACK <tool>` for each tool the scripts need that is absent;
@@ -117,7 +126,9 @@ public enum DiagCommands {
         return "PATH=\(basePath); export PATH; d=; "
             + "pick() { for c in \(pushDirectories.joined(separator: " ")); do "
             + "if mkdir -p \"$c\" 2>/dev/null && { : >> \"$c/.w\"; } 2>/dev/null; then d=$c; return 0; fi; done; return 1; }; "
-            + "if pick; then :; else mount -uw / >/dev/null 2>&1; if pick; then echo \"\(remountMarker)\"; fi; fi; "
+            + "if pick; then :; else "
+            + "{ mount_tmpfs -s 16m tmpfs \(tmpfsMountPoint) >/dev/null 2>&1 || mount_tmpfs tmpfs \(tmpfsMountPoint) >/dev/null 2>&1 || mount_tmpfs \(tmpfsMountPoint) >/dev/null 2>&1; } && pick && echo \"\(tmpfsMarker)\"; "
+            + "if [ -n \"$d\" ]; then :; else mount -uw / >/dev/null 2>&1; if pick; then echo \"\(remountMarker)\"; fi; fi; fi; "
             + "echo \"\(dirMarkerPrefix)$d\"; "
             + "for s in \(list); do "
             + "if command -v \"$s\" >/dev/null 2>&1; then echo \"\(haveMarkerPrefix)$s\"; fi; done; "

@@ -39,6 +39,38 @@ struct IPSWMeDeviceResponse: Codable {
     let firmwares: [IPSWMeFirmware]
 }
 
+/// Which script turns an OTA plus an Apple TV donor into a restorable .ipsw.
+///
+/// tihmstar's makeipsw.sh reads the AppleArchive (`yaa`) payloads that
+/// audioOS 14+ OTAs ship. A 13.x OTA is older than that: its
+/// `payloadv2/payload.NNN` are pbzx record streams, there is no
+/// `payload_chunks.txt`, `data_payload` is not empty, and the 17M61 boot
+/// loaders are encrypted with keys the shared `firmware_keys.zip` doesn't
+/// hold — five blockers makeipsw.sh stops on, each checked against the real
+/// files on 2026-11-25 (research/makeipsw13/README.md). The 13.x recipe is
+/// `makeipsw13.sh`, which restored 13.4.8 (17M61) end to end on the bench
+/// pod on 2026-11-25 16:17.
+public enum BuildRecipe: String, Sendable, Hashable {
+    /// tihmstar's makeipsw.sh, downloaded from GitHub at build time. 14.x and up.
+    case makeipsw
+    /// Our makeipsw13.sh + ota_payload_extract.py for 13.x OTAs, with the
+    /// private 17M61 keys from a folder on this Mac (never in the repo).
+    case makeipsw13
+
+    public var title: String {
+        switch self {
+        case .makeipsw: return "makeipsw.sh"
+        case .makeipsw13: return "makeipsw13 (experimental)"
+        }
+    }
+
+    /// The recipe for a HomePod software version. 13.x (and anything older)
+    /// is the pbzx-era OTA format; 14.x onwards is AppleArchive.
+    public static func forVersion(_ version: String) -> BuildRecipe {
+        FirmwareCatalog.compareVersions(version, "14") == .orderedAscending ? .makeipsw13 : .makeipsw
+    }
+}
+
 /// A HomePod software version you can build an IPSW from, with the matching
 /// Apple TV donor (if ipsw.me has one).
 public struct BuildableRelease: Identifiable, Hashable, Sendable {
@@ -48,6 +80,13 @@ public struct BuildableRelease: Identifiable, Hashable, Sendable {
     public var version: String { ota.displayVersion }
     public var build: String { ota.buildid }
     public var isSigned: Bool { ota.signed }
+    /// Which build script this release needs (see `BuildRecipe`).
+    public var recipe: BuildRecipe { BuildRecipe.forVersion(version) }
+
+    public init(ota: IPSWMeFirmware, donor: IPSWMeFirmware?) {
+        self.ota = ota
+        self.donor = donor
+    }
 }
 
 public enum FirmwareCatalog {

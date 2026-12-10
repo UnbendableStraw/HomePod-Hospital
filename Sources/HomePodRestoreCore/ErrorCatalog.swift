@@ -72,12 +72,36 @@ public enum ErrorCatalog {
                    suggestions: ["Free up at least 10 GB of disk space.", "Delete the firmware in the Firmware tab and download it again."],
                    severity: .fatal, category: .firmware,
                    patterns: ["Unable to extract filesystem", "Unable to extract", "ERROR: Unable to open IPSW", "not a valid IPSW", "Unable to read BuildManifest"]),
+        KnownIssue(id: "fw.digest",
+                   title: "This firmware isn't the file Apple signed",
+                   explanation: "Every object in an .ipsw is listed in its BuildManifest.plist with a digest. One of them doesn't match, which means the file has been changed since Apple built it — a patched boot loader looks completely normal otherwise, so the app checks and refuses rather than installing it.",
+                   suggestions: [
+                    "Delete this firmware in the Firmware tab and download it again.",
+                    "If you built it yourself, build it again from an .ipsw or OTA downloaded straight from Apple.",
+                    "If a second download fails the same check, whoever you got it from didn't give you Apple's file.",
+                   ],
+                   severity: .fatal, category: .firmware,
+                   patterns: ["is not the file Apple signed", "doesn't match Apple's build manifest"]),
         KnownIssue(id: "fw.verify",
                    title: "The installed software failed verification",
                    explanation: "Data got corrupted on the way to the HomePod. This is usually a flaky USB connection or cable.",
                    suggestions: [reseat, "Try a different USB cable or port (avoid unpowered hubs).", "Try again."],
                    severity: .fatal, category: .connection,
                    patterns: ["Status: Verification Error"]),
+
+        KnownIssue(id: "fw.mixedBuild",
+                   title: "These boot files come from different builds",
+                   explanation: "A HomePod's boot ROM remembers the signing manifest of the first boot file it checks and makes every later stage match it. Files from two different builds (or signed with two different tickets) are rejected by the hardware itself, before any software can report an error — the HomePod just looks dead. Nothing was written.",
+                   suggestions: [
+                    "Use one complete set from one build: the boot loaders, device tree, kernel and SEP firmware all have to come from the same firmware.",
+                    "Download the recommended firmware in the Firmware tab and use that, rather than a hand-assembled .ipsw.",
+                    "If you built this .ipsw yourself, build it again from a single OTA.",
+                   ],
+                   severity: .fatal, category: .firmware,
+                   // No log patterns on purpose: the hardware rejects a mixed set
+                   // silently, so there is nothing to match. BootSetConsistency
+                   // raises this issue from its preflight instead.
+                   patterns: []),
 
         // ---- Transient ------------------------------------------------------
         KnownIssue(id: "transient.nitrogen",

@@ -128,8 +128,12 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
                 return
             }
 
-            // 2. Restore / boot test
+            // 2. Check the firmware before any of it goes over USB
             guard let firmware else { throw JobError.message("No firmware selected.") }
+            try await verify(firmware: firmware)
+            try checkCancelled()
+
+            // 3. Restore / boot test
             try await runIdevicerestore(firmware: firmware)
         } catch JobError.cancelled {
             finish(.cancelled, status: "Cancelled")
@@ -183,6 +187,68 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
         let issue = ErrorCatalog.issue(id: "conn.pwn")!
         writeLog("gaster pwn failed after 3 attempts.\n\(lastOutput.suffix(1500))\n")
         throw JobError.issue(issue.id, issue.title)
+    }
+
+    /// Nothing is sent to a HomePod before every firmware object in the .ipsw
+    /// has been compared with the Digest in the archive's own
+    /// BuildManifest.plist. A patched boot loader looks exactly like Apple's,
+    /// so a mismatch stops the job — it is never a warning. An .ipsw built
+    /// with makeipsw.sh replaces its boot loaders, root filesystem and restore
+    /// ramdisk on purpose: those parts can't be checked against Apple and are
+    /// reported as such, while everything Apple did ship still has to match.
+    private func verify(firmware: FirmwareItem) async throws {
+        setStatus(.preparing, "Checking the firmware against Apple's manifest…")
+        let report: FirmwareVerification
+        do {
+            report = try await FirmwareVerifier.verify(ipsw: firmware.url)
+        } catch {
+            writeLog("Couldn't read the firmware's build manifest: \(error.localizedDescription)\n")
+            throw JobError.issue("fw.extract", "The firmware file couldn't be read: \(error.localizedDescription)")
+        }
+        writeLog("Firmware check (\(report.version) \(report.build)): \(report.verdict.rawValue) — \(report.summary)\n")
+        for check in report.checks {
+            writeLog("  \(check.key): \(check.result.rawValue)  \(check.path)\n")
+        }
+        guard report.verdict.isSafeToSend else {
+            throw JobError.issue("fw.digest", report.summary)
+        }
+        try await checkOneBuild(firmware: firmware)
+    }
+
+    /// Refuses a firmware whose boot objects don't all come from one build.
+    ///
+    /// A restore installs the boot chain to the HomePod's flash, and from
+    /// stage 2 onwards the hardware makes every stage's signing manifest match
+    /// the one the boot ROM pinned (see BootSetConsistency). A mixed set is
+    /// rejected before any software can report it and the pod then looks dead,
+    /// so it has to be refused here, while nothing has been written.
+    ///
+    /// A boot test only boots a ramdisk over USB (`-z`), where the ROM exempts
+    /// the image it loads — there a mixture is a note in the log, not a stop.
+    private func checkOneBuild(firmware: FirmwareItem) async throws {
+        let objects: [BootObject]
+        do {
+            objects = try await IPSWInspector.bootObjects(in: firmware.url)
+        } catch {
+            // Unreadable firmware is `verify` and idevicerestore's problem to
+            // report, with a better message than this check could give.
+            writeLog("Boot-set check skipped: \(error.localizedDescription)\n")
+            return
+        }
+        guard !objects.isEmpty else { return }
+        writeLog("Boot set: " + objects.map(\.label).joined(separator: "; ") + "\n")
+
+        let delivery: BootSetDelivery = kind == .restore ? .flash : .usbDFU
+        let problems = BootSetConsistency.check(objects)
+        guard !problems.isEmpty else { return }
+        if let note = BootSetConsistency.note(for: objects, delivery: delivery) {
+            writeLog("MIXED BOOT SET: " + note + "\n")
+        }
+        guard let refusal = BootSetConsistency.refusal(for: objects, delivery: delivery,
+                                                       action: "This restore") else { return }
+        writeLog(refusal + "\n")
+        throw JobError.issue(BootSetConsistency.issueID,
+                             problems.map(\.headline).joined(separator: " "))
     }
 
     private func runIdevicerestore(firmware: FirmwareItem) async throws {

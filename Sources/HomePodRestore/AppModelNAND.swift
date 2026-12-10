@@ -20,7 +20,7 @@ extension AppModel {
         }
         nandHealth[id] = NANDHealthState()
         var args = ["-q", "com.apple.disk_usage", "-k", "NANDInfo", "-x"]
-        if let udid = Self.udid(fromUSBSerial: device.serial) { args = ["-u", udid] + args }
+        if let udid = device.udid { args = ["-u", udid] + args }
         let runner = ProcessRunner(executable: tool, arguments: args)
         Task {
             var state = NANDHealthState(running: false)
@@ -39,12 +39,12 @@ extension AppModel {
     }
 
     /// In normal mode a device's USB serial number is its UDID (40 hex digits
-    /// on an A8). Anything else: let ideviceinfo pick the only device.
+    /// on an A8, R46.3). Anything else: let ideviceinfo pick the only device.
+    /// The rule lives in Core (`ConnectedDevice.udid(fromUSBSerial:)`) so the
+    /// Device Log and crash-report pull use the same one; this stays for
+    /// callers that have a bare serial string.
     static func udid(fromUSBSerial serial: String) -> String? {
-        let s = serial.trimmingCharacters(in: .whitespaces)
-        let hex = s.replacingOccurrences(of: "-", with: "")
-        guard (24...40).contains(hex.count), hex.allSatisfy(\.isHexDigit) else { return nil }
-        return s
+        ConnectedDevice.udid(fromUSBSerial: serial)
     }
 
     static func nandReadError(_ output: String) -> String {

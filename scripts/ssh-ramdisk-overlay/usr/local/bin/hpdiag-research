@@ -1,0 +1,583 @@
+#!/bin/sh
+# hpdiag-research - research-pod switches (boot-task renames) and the
+# "let it update" snapshot removal.  THIS SCRIPT WRITES TO THE SYSTEM VOLUME
+# in every mode but "status".  Research / experimental only; the app shows it
+# behind Advanced and confirms every write.
+#
+#   hpdiag-research status                    read-only report (JSON)
+#   hpdiag-research oblit-off | oblit-on      rename /usr/libexec/mobile_obliterator
+#   hpdiag-research msu-off   | msu-on        rename /usr/libexec/MSUEarlyBootTask
+#   hpdiag-research ota-off   | ota-on        rename the three OTA daemons (all or nothing)
+#   hpdiag-research rootlive-on | rootlive-off  NVRAM root-live-fs=1 (force-synced) / delete it
+#   hpdiag-research snapshot-delete [NAME]    delete Apple's com.apple.os.update-* snapshot
+#
+# WHY root-live-fs (R61.1, R61.4): the boot root is chosen as root-live-fs != 0
+# -> the LIVE volume, else the boot snapshot (R41).  root-live-fs is an
+# ordinary persistent NVRAM variable, not a one-shot: written with "nvram -s"
+# it survived a cold boot (job 624).  Only "-s" (FORCESYNCNOW) reaches NOR -
+# a plain set never does (R59.0/R60, controlled A/B jobs 623/624) - so both
+# the set and the delete here carry "-s", and both are read back by VALUE.
+# Arming it makes the pod boot its live volume while Apple's snapshot stays as
+# the known-good fallback, which is why it is tried before any snapshot delete.
+# Refused when the live volume is sparse: that volume cannot boot (job 560).
+#
+# THE OTA DAEMONS (R61.4, [I] - stated benign, NOT yet run on a pod): on 17M61
+# the update machinery is three ordinary LaunchDaemons with no RequireRun /
+# RequireSuccess / RebootOnExitCode in the signed MRM cache.  R39.2 recorded
+# that launchd panics on a missing CACHED executable; R61.4 states these three
+# are benign when absent.  Until a pod has booted with them renamed, treat the
+# "ota-off" mode as the experiment it is.  All three or nothing: every path is
+# checked before the first mv, and a failed mv renames the done ones back.
+#
+# WHY the renames are safe (R47.1, R39.2 case 5): finish-obliteration and
+# MSUEarlyBootTask are launchd BOOT TASKS without RequireRun, and launchd's
+# verified exit handling treats an ABSENT program as "optional boot task not
+# present" and carries on.  Making the program absent is the benign branch.
+# The two paths are HARDCODED and nothing else is ever renamed: the same move
+# on a cached daemon panics launchd ("missing executable", R39.2), and placing
+# anything executable AT a boot-task path kills PID 1 (R39.1).  Rename; never
+# substitute.  The original is kept beside itself as <name>.nicsfix-orig, so
+# the "on" modes are the exact reverse.
+#
+# WHY the snapshot delete is gated (job 560 vs job 608, R51.0): on a stock
+# restore the live System volume is SPARSE (49 /usr/libexec entries, no
+# launchd - job 606) and the sealed snapshot IS the system.  Deleting the
+# snapshot then leaves nothing bootable ("Process 1 exec of /sbin/launchd
+# failed, errno 2", job 560).  Once the live volume is complete (132 entries,
+# launchd present - job 607/608) the kernel's failed snapshot lookup falls back
+# to the live volume and the pod boots.  So the delete refuses unless the live
+# volume looks complete.  The snapshot is only ever DELETED with "snaputil -d",
+# the one form that worked in job 608; never reverted, never recreated.
+#
+# BSD disk numbers are NOT stable across ramdisk boots (2026-11-24: one boot
+# had the main container at disk2 and disk1s1 was the Recovery volume).  The
+# proven scripts hardcode /dev/disk1s1 and it has held on every job of the
+# current series, so it stays the default - but every write mode first mounts
+# it READ-ONLY and checks by content that it is the System volume before
+# remounting read-write.  A failed check is a JSON error and no write.
+#
+# R56.0: ending a session without a clean umount makes APFS discard every
+# write, so "sync; umount /mnt1" is the LAST pod action of every write mode.
+# Output: one JSON object between ===HPDIAG_JSON_BEGIN=== / ===HPDIAG_JSON_END===.
+PATH=/usr/bin:/usr/sbin:/bin:/sbin:/usr/local/bin:/usr/local/sbin; export PATH
+LC_ALL=C
+export LC_ALL
+
+# ---- shared helpers (duplicated in every hpdiag-* script on purpose, so each
+# ---- script stays standalone and can be copied/run on its own) --------------
+# Tools: the SSH ramdisk (audioOS 17.5 restore ramdisk + SSHRD overlay) has NO
+# awk, tr, sort, od, strings, base64 or timeout.  Everything below uses only
+# shell builtins (POSIX sh features - /bin/sh there is bash 3.2) plus sed, grep,
+# head, cut and wc, all of which the ramdisk carries.  Keep it that way.
+# (The ioreg helpers are deliberately left out: this script never touches the
+# registry - on the research ramdisk even targeted ioreg has killed sessions.)
+TAB=$(printf '\t')
+NL='
+'
+UC=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+LC=abcdefghijklmnopqrstuvwxyz
+J=""       # accumulated ,"key":value pairs for the output object
+NOTES=""   # human-readable notes, joined with "; "
+
+have() { command -v "$1" >/dev/null 2>&1; }
+# Keep printable ASCII + newlines only, so output can never break JSON.
+# (LC_ALL=C, so the bracket range is plain bytes 0x20-0x7e.)
+clean() { sed -e "s/$TAB/ /g" -e 's/[^ -~]//g'; }
+esc() { sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+# stdin lines -> one line, joined with "," / with a literal \n
+joincomma() { sed -e ':a' -e '$!N' -e 's/\n/,/' -e 'ta'; }
+joinnl() { sed -e ':a' -e '$!N' -e 's/\n/\\n/' -e 'ta'; }
+# lowercase stdin (ASCII)
+lower() { sed -e "y/$UC/$LC/"; }
+# stdin -> one JSON string literal (newlines become \n)
+json_str() { printf '"%s"' "$(clean | esc | joinnl)"; }
+jstr() { printf '%s' "$1" | json_str; }
+# Raw text for the app's "show raw" view, capped so SSH output stays small.
+jraw() { printf '%s' "$1" | head -c "${HPDIAG_RAW_MAX:-6000}" | json_str; }
+# Number if plain decimal, quoted string otherwise, nothing if empty.
+jnum() {
+  case "$1" in
+    '') ;;
+    0) printf 0 ;;
+    0*|*[!0-9]*) jstr "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+# lines -> JSON array of strings (trimmed, de-duplicated, capped at $1 lines)
+lines_json() {
+  lj_body=$(clean | sed -e 's/^[ |]*//' | {
+    lj_n=0; lj_seen=$NL
+    while IFS= read -r lj_l || [ -n "$lj_l" ]; do
+      [ "$lj_n" -lt "${1:-60}" ] || break
+      [ -n "$lj_l" ] || continue
+      case "$lj_seen" in *"$NL$lj_l$NL"*) continue ;; esac
+      lj_seen="$lj_seen$lj_l$NL"; lj_n=$((lj_n + 1))
+      [ "${#lj_l}" -gt 300 ] && lj_l="$(printf '%s\n' "$lj_l" | cut -c 1-300)..."
+      printf '%s\n' "$lj_l"
+    done
+  } | esc | sed -e 's/^.*$/"&"/' | joincomma)
+  printf '[%s]' "$lj_body"
+}
+add() { [ -n "$2" ] && J="$J,\"$1\":$2"; return 0; }
+note() { NOTES="${NOTES}${NOTES:+; }$1"; }
+# finish <ok:true|false> <verdict>  -- print the framed JSON object and exit
+finish() {
+  [ -n "$NOTES" ] && add note "$(jstr "$NOTES")"
+  printf '%s\n' '===HPDIAG_JSON_BEGIN==='
+  printf '{"tool":"%s","ok":%s,"verdict":"%s"%s}\n' "$TOOL" "$1" "$2" "$J"
+  printf '%s\n' '===HPDIAG_JSON_END==='
+  exit 0
+}
+# sed/grep/head/cut/wc do all the parsing; if one is missing every value would
+# come back silently empty, so report that instead (uses no helper that needs them).
+need_tools() {
+  for t in sed grep head cut wc; do
+    have "$t" || { J="$J,\"error\":\"required tool '$t' not found on this ramdisk\""; finish false info; }
+  done
+}
+# ---- end shared helpers ------------------------------------------------------
+
+TOOL=research
+MODE=${1:-status}
+EXPECT=${2:-}
+need_tools
+add mode "$(jstr "$MODE")"
+
+# refuse <message>: nothing was written (or the write did not verify).  JSON
+# with "ok":false and an "error"; exit 2 so the app's exit marker shows it too.
+refuse() {
+  add error "$(jstr "$1")"
+  [ -n "$NOTES" ] && add note "$(jstr "$NOTES")"
+  printf '%s\n' '===HPDIAG_JSON_BEGIN==='
+  printf '{"tool":"%s","ok":false,"verdict":"fail"%s}\n' "$TOOL" "$J"
+  printf '%s\n' '===HPDIAG_JSON_END==='
+  exit 2
+}
+
+# The ONLY paths this script will ever rename.  No path argument.
+# Boot tasks without RequireRun (R47.1):
+OBLIT=/usr/libexec/mobile_obliterator
+MSU=/usr/libexec/MSUEarlyBootTask
+# The three OTA LaunchDaemons (R61.4; renamed all-or-nothing):
+SUCTRL=/System/Library/PrivateFrameworks/SoftwareUpdateController.framework/Support/sucontrollerd
+SWUPD=/System/Library/PrivateFrameworks/MobileSoftwareUpdate.framework/Support/softwareupdated
+MASSET=/usr/libexec/mobileassetd
+BACKUP_SUFFIX=.nicsfix-orig
+# The one NVRAM variable this script writes (R61.1).
+RLFS=root-live-fs
+# The System volume as every job of the current series has seen it (R11, R55).
+VOL=/dev/disk1s1
+MNT=/mnt1
+# A live volume with fewer entries than this is the sparse stock-restore shape
+# (49 in job 606); a complete one has 132 (17M61) or 227 (24K157), R47.0.
+LIBEXEC_COMPLETE_MIN=100
+
+case "$MODE" in
+  status|oblit-off|oblit-on|msu-off|msu-on|ota-off|ota-on|rootlive-on|rootlive-off|snapshot-delete) ;;
+  *) refuse "unknown mode '$MODE' (status|oblit-off|oblit-on|msu-off|msu-on|ota-off|ota-on|rootlive-on|rootlive-off|snapshot-delete)" ;;
+esac
+# Rule 2: never hide a tool's absence.  These are the ramdisk's own /sbin and
+# /usr/bin tools (job 589 inventory); report if one is missing, do nothing.
+for t in mount mount_apfs umount snaputil mv sync ls mkdir; do
+  have "$t" || refuse "required tool '$t' not found on this ramdisk"
+done
+if [ -n "$EXPECT" ]; then
+  [ "$MODE" = snapshot-delete ] || refuse "only snapshot-delete takes a second argument"
+  printf '%s\n' "$EXPECT" | grep -q -E -e '^com\.apple\.os\.update-[0-9A-Fa-f]{40}$' \
+    || refuse "expected snapshot name is not of the form com.apple.os.update-<40 hex>"
+fi
+
+# ---- volume helpers ---------------------------------------------------------
+fsize() { wc -c < "$1" 2>/dev/null | sed -e 's/[^0-9]//g'; }
+is_mounted() { mount 2>/dev/null | grep -q -e " $MNT "; }
+mounted_ro() { mount 2>/dev/null | grep -e " $MNT " | grep -q -e 'read-only'; }
+# mount_sysvol ro|rw : (re)mount $VOL at $MNT and verify BY VALUE that it is
+# mounted the way we asked.  Sets ERR and returns 1 on any failure.  The
+# umount/sleep/mount cycle is the proven remount() helper from bootswap2.sh.
+mount_sysvol() {
+  umount "$MNT" 2>/dev/null
+  # The ramdisk root is read-only (R47.3); if the mount point is missing, the
+  # same RAM-only remount the script push uses makes room for it. NAND untouched.
+  mkdir -p "$MNT" 2>/dev/null || { mount -uw / >/dev/null 2>&1; mkdir -p "$MNT" 2>/dev/null; }
+  [ -d "$MNT" ] || { ERR="no $MNT mount point on this ramdisk and it could not be created"; return 1; }
+  [ -e "$VOL" ] || { ERR="$VOL does not exist on this ramdisk boot (BSD disk numbers are not stable; the System volume was not found at its usual number). Nothing was changed."; return 1; }
+  sleep 2
+  if [ "$1" = ro ]; then
+    MOUNT_OUT=$(mount_apfs -o ro "$VOL" "$MNT" 2>&1); MOUNT_RC=$?
+  else
+    MOUNT_OUT=$(mount_apfs "$VOL" "$MNT" 2>&1); MOUNT_RC=$?
+  fi
+  if ! is_mounted; then
+    ERR="mount_apfs $VOL ($1) did not mount (rc=$MOUNT_RC): $(printf '%s' "$MOUNT_OUT" | clean | head -c 200). Nothing was changed."
+    return 1
+  fi
+  if [ "$1" = rw ] && mounted_ro; then
+    ERR="$VOL came up read-only when a read-write mount was asked for. Nothing was changed."
+    return 1
+  fi
+  return 0
+}
+# The content check that stands in for a stable disk number: SystemVersion.plist
+# and launchd exist and /usr/libexec is a directory.  (A sparse stock-restore
+# live volume has no launchd - job 606 - and so also fails this; a rename there
+# would be invisible anyway because the pod boots its snapshot, R41.)
+is_system_volume() {
+  [ -f "$MNT/System/Library/CoreServices/SystemVersion.plist" ] \
+    && [ -f "$MNT/sbin/launchd" ] \
+    && [ -d "$MNT/usr/libexec" ]
+}
+# Everything "status" reports about the mounted volume, read-only.
+collect_live() {
+  SYSVOL=false; is_system_volume && SYSVOL=true
+  LIBEXEC_N=""; [ -d "$MNT/usr/libexec" ] && LIBEXEC_N=$(( $(ls "$MNT/usr/libexec" 2>/dev/null | wc -l) ))
+  LAUNCHD_PRESENT=false; LAUNCHD_SIZE=""
+  if [ -f "$MNT/sbin/launchd" ]; then LAUNCHD_PRESENT=true; LAUNCHD_SIZE=$(fsize "$MNT/sbin/launchd"); fi
+  MRM_PRESENT=false; [ -f "$MNT/System/Library/Caches/com.apple.xpc.launchd/mrm.plist" ] && MRM_PRESENT=true
+  BUILD=""
+  sv="$MNT/System/Library/CoreServices/SystemVersion.plist"
+  [ -f "$sv" ] && BUILD=$(grep -a -A 1 -e 'ProductBuildVersion' "$sv" 2>/dev/null | sed -n -e 's/.*<string>\([^<]*\)<\/string>.*/\1/p' | head -n 1 | clean)
+  SNAPS_RAW=$(snaputil -l "$MNT" 2>&1 | clean)
+  APPLE_SNAPS=$(printf '%s\n' "$SNAPS_RAW" | grep -E -e '^com\.apple\.os\.update-[0-9A-Fa-f]{40}$')
+  APPLE_N=$(( $(printf '%s\n' "$APPLE_SNAPS" | grep -c -e 'com.apple.os.update') ))
+  SNAP=$(printf '%s\n' "$APPLE_SNAPS" | head -n 1)
+  LIVE_COMPLETE=false
+  [ "${LIBEXEC_N:-0}" -ge "$LIBEXEC_COMPLETE_MIN" ] 2>/dev/null && [ "$LAUNCHD_PRESENT" = true ] && LIVE_COMPLETE=true
+}
+# One boot task as JSON: present only counts a REGULAR file (a symlink or a
+# directory at the path is reported as its kind and is never renamed).
+task_json() {
+  tj_p="$MNT$1"; tj_b="$tj_p$BACKUP_SUFFIX"
+  tj_kind=absent
+  if [ -L "$tj_p" ]; then tj_kind=symlink
+  elif [ -f "$tj_p" ]; then tj_kind=file
+  elif [ -d "$tj_p" ]; then tj_kind=dir
+  elif [ -e "$tj_p" ]; then tj_kind=other; fi
+  tj_present=false; [ "$tj_kind" = file ] && tj_present=true
+  tj_size=""; [ "$tj_kind" = file ] && tj_size=$(fsize "$tj_p")
+  tj_bp=false; [ ! -L "$tj_b" ] && [ -f "$tj_b" ] && tj_bp=true
+  tj_bs=""; [ "$tj_bp" = true ] && tj_bs=$(fsize "$tj_b")
+  printf '{"path":%s,"kind":"%s","present":%s,"renamedBackupPresent":%s' "$(jstr "$1")" "$tj_kind" "$tj_present" "$tj_bp"
+  [ -n "$tj_size" ] && printf ',"size":%s' "$(jnum "$tj_size")"
+  [ -n "$tj_bs" ] && printf ',"backupSize":%s' "$(jnum "$tj_bs")"
+  printf '}'
+}
+add_live_fields() {
+  add volume "$(jstr "$VOL")"
+  add looksLikeSystemVolume "$SYSVOL"
+  add tasks "{\"obliteration\":$(task_json "$OBLIT"),\"softwareUpdateEarlyBoot\":$(task_json "$MSU")}"
+  add daemons "[$(task_json "$SUCTRL"),$(task_json "$SWUPD"),$(task_json "$MASSET")]"
+  add snapshots "$(printf '%s\n' "$SNAPS_RAW" | lines_json 20)"
+  add appleSnapshotCount "$APPLE_N"
+  [ -n "$SNAP" ] && add bootSnapshotName "$(jstr "$SNAP")"
+  add libexecCount "$(jnum "$LIBEXEC_N")"
+  add launchdPresent "$LAUNCHD_PRESENT"
+  add launchdSize "$(jnum "$LAUNCHD_SIZE")"
+  add mrmPlistPresent "$MRM_PRESENT"
+  [ -n "$BUILD" ] && add productBuildVersion "$(jstr "$BUILD")"
+  add liveVolumeLooksComplete "$LIVE_COMPLETE"
+}
+# NVRAM root-live-fs decides whether the pod boots the live volume or its
+# snapshot (R41, R61.1).  Read-only, one variable.  Value, not just name
+# (R57.5): "root-live-fs<TAB>1" is set; "data was not found" is unset.
+read_root_live_fs() {
+  RLFS_PRESENT=false; RLFS_VALUE=""
+  rl=$(nvram "$RLFS" 2>&1 | clean | head -n 1)
+  case "$rl" in
+    "$RLFS"*)
+      RLFS_PRESENT=true
+      rlv=${rl#"$RLFS"}
+      RLFS_VALUE=$(printf '%s' "$rlv" | sed -e 's/^ *//' -e 's/ *$//') ;;
+  esac
+}
+add_root_live_fs() {
+  if have nvram; then
+    add nvramTool true
+    read_root_live_fs
+    add rootLiveFSPresent "$RLFS_PRESENT"
+    [ "$RLFS_PRESENT" = true ] && add rootLiveFS "$(jstr "$RLFS_VALUE")"
+  else
+    add nvramTool false
+    note "nvram tool not on this ramdisk - root-live-fs not read"
+  fi
+}
+
+# ---- status (read-only) -----------------------------------------------------
+do_status() {
+  ERR=""
+  if mount_sysvol ro; then
+    collect_live
+    add_live_fields
+    umount "$MNT" 2>/dev/null
+  else
+    add looksLikeSystemVolume false
+    note "$ERR"
+  fi
+  add_root_live_fs
+  [ -z "$ERR" ] || finish true info
+  [ "$SYSVOL" = true ] || note "$VOL is mounted but does not look like the System volume (no SystemVersion.plist / launchd / usr/libexec) - a sparse stock-restore live volume (job 606) or another volume at this disk number"
+  finish true info
+}
+
+# ---- rename (oblit-off / oblit-on / msu-off / msu-on) -----------------------
+# do_rename <from> <to>: both under /usr/libexec on the System volume, derived
+# from the two hardcoded paths above.  Flow: read-only mount + content check,
+# then read-write remount, then ONE mv, verified by value, then sync; umount.
+do_rename() {
+  dr_src=$1; dr_dst=$2
+  ERR=""; MV_RC=""; SRC_GONE=""; DST_PRESENT=""; DST_SIZE=""
+  mount_sysvol ro
+  if [ -z "$ERR" ]; then
+    is_system_volume || ERR="$VOL does not look like the System volume (no SystemVersion.plist / launchd / usr/libexec) - a sparse stock-restore live volume or another volume at this disk number. Nothing was changed."
+  fi
+  if [ -z "$ERR" ]; then
+    if [ -L "$MNT$dr_src" ] || [ ! -f "$MNT$dr_src" ]; then
+      if [ ! -e "$MNT$dr_src" ] && [ ! -L "$MNT$dr_src" ] && [ -f "$MNT$dr_dst" ] && [ ! -L "$MNT$dr_dst" ]; then
+        ERR="already in that state: $dr_dst is there and $dr_src is not. Nothing was changed."
+      elif [ ! -e "$MNT$dr_src" ] && [ ! -L "$MNT$dr_src" ]; then
+        ERR="$dr_src is absent on the live volume (and so is $dr_dst) - absent is the benign branch for this boot task (R47.1), but there is nothing to rename. Nothing was changed."
+      else
+        ERR="$dr_src is not a regular file on the System volume (a symlink or directory is never renamed). Nothing was changed."
+      fi
+    elif [ -e "$MNT$dr_dst" ] || [ -L "$MNT$dr_dst" ]; then
+      ERR="$dr_dst already exists alongside $dr_src - both present is a state this tool will not touch. Nothing was changed."
+    fi
+  fi
+  [ -z "$ERR" ] && mount_sysvol rw
+  if [ -z "$ERR" ]; then
+    # Same checks again on the read-write mount (a remount is a fresh view).
+    if [ -L "$MNT$dr_src" ] || [ ! -f "$MNT$dr_src" ]; then
+      ERR="$dr_src disappeared between the read-only check and the read-write mount. Nothing was changed."
+    elif [ -e "$MNT$dr_dst" ] || [ -L "$MNT$dr_dst" ]; then
+      ERR="$dr_dst appeared between the read-only check and the read-write mount. Nothing was changed."
+    else
+      MV_OUT=$(mv "$MNT$dr_src" "$MNT$dr_dst" 2>&1); MV_RC=$?
+      SRC_GONE=false; [ ! -e "$MNT$dr_src" ] && [ ! -L "$MNT$dr_src" ] && SRC_GONE=true
+      DST_PRESENT=false; [ ! -L "$MNT$dr_dst" ] && [ -f "$MNT$dr_dst" ] && DST_PRESENT=true
+      [ "$DST_PRESENT" = true ] && DST_SIZE=$(fsize "$MNT$dr_dst")
+      LS_AFTER=$(ls -l "$MNT$dr_src" "$MNT$dr_dst" 2>&1 | clean)
+    fi
+  fi
+  sync
+  UMOUNT_OUT=$(umount "$MNT" 2>&1); UMOUNT_RC=$?
+}
+report_rename() {
+  add action '"rename"'
+  add from "$(jstr "$1")"
+  add to "$(jstr "$2")"
+  [ -n "$MV_RC" ] && add mvRC "$MV_RC"
+  [ -n "$MV_OUT" ] && add mvOutput "$(jstr "$MV_OUT")"
+  [ -n "$SRC_GONE" ] && add sourceGone "$SRC_GONE"
+  [ -n "$DST_PRESENT" ] && add targetPresent "$DST_PRESENT"
+  [ -n "$DST_SIZE" ] && add targetSize "$(jnum "$DST_SIZE")"
+  [ -n "$LS_AFTER" ] && add listing "$(jraw "$LS_AFTER")"
+  [ -n "$UMOUNT_RC" ] && add umountRC "$UMOUNT_RC"
+  [ -z "$ERR" ] || refuse "$ERR"
+  [ "${MV_RC:-1}" -eq 0 ] 2>/dev/null || refuse "mv failed (rc=$MV_RC): $(printf '%s' "$MV_OUT" | clean | head -c 200)"
+  [ "$SRC_GONE" = true ] && [ "$DST_PRESENT" = true ] && [ "${DST_SIZE:-0}" -gt 0 ] 2>/dev/null \
+    || refuse "rename did not verify by value (source gone: $SRC_GONE, target present: $DST_PRESENT, size: ${DST_SIZE:-0})"
+  [ "$UMOUNT_RC" -eq 0 ] 2>/dev/null || refuse "final umount failed (rc=$UMOUNT_RC): $(printf '%s' "$UMOUNT_OUT" | clean | head -c 200) - APFS may discard the rename (R56.0); read status again before trusting it"
+  add verified true
+  finish true pass
+}
+
+# ---- rename set (ota-off / ota-on): all three or nothing -----------------------
+# rs_pair <off|on> <path>: the rename for one program in that direction.
+rs_pair() {
+  if [ "$1" = off ]; then rs_src=$2; rs_dst=$2$BACKUP_SUFFIX; else rs_src=$2$BACKUP_SUFFIX; rs_dst=$2; fi
+}
+# rs_check <off|on> <path>...: every source a regular file, no target present.
+# Sets ERR on the first problem; nothing is renamed if any path fails.
+rs_check() {
+  rc_dir=$1; shift
+  for rc_p in "$@"; do
+    rs_pair "$rc_dir" "$rc_p"
+    if [ -L "$MNT$rs_src" ] || [ ! -f "$MNT$rs_src" ]; then
+      if [ ! -e "$MNT$rs_src" ] && [ ! -L "$MNT$rs_src" ] && [ -f "$MNT$rs_dst" ] && [ ! -L "$MNT$rs_dst" ]; then
+        ERR="already in that state for $rc_p ($rs_dst is there, $rs_src is not). All three must be in the same state; nothing was changed."
+      else
+        ERR="$rs_src is not a regular file on the System volume. All three OTA daemons must be present as regular files; nothing was changed."
+      fi
+      return 1
+    elif [ -e "$MNT$rs_dst" ] || [ -L "$MNT$rs_dst" ]; then
+      ERR="$rs_dst already exists alongside $rs_src - this tool will not touch that. Nothing was changed."
+      return 1
+    fi
+  done
+  return 0
+}
+# do_rename_set <off|on> <path>...: read-only mount + content check, rw remount,
+# the same check again, then one mv per path in order.  A failed mv renames the
+# ones already done back (they are independent renames) and reports both lists.
+do_rename_set() {
+  rs_dir=$1; shift
+  ERR=""; RS_RESULTS=""; RS_DONE=""; RS_ROLLED=""; RS_ROLLFAIL=""
+  mount_sysvol ro
+  if [ -z "$ERR" ]; then
+    is_system_volume || ERR="$VOL does not look like the System volume (no SystemVersion.plist / launchd / usr/libexec). Nothing was changed."
+  fi
+  [ -z "$ERR" ] && rs_check "$rs_dir" "$@"
+  [ -z "$ERR" ] && mount_sysvol rw
+  [ -z "$ERR" ] && rs_check "$rs_dir" "$@"
+  if [ -z "$ERR" ]; then
+    for rs_p in "$@"; do
+      rs_pair "$rs_dir" "$rs_p"
+      RS_OUT=$(mv "$MNT$rs_src" "$MNT$rs_dst" 2>&1); rs_rc=$?
+      rs_ok=false
+      [ "$rs_rc" -eq 0 ] && [ ! -e "$MNT$rs_src" ] && [ ! -L "$MNT$rs_src" ] && [ ! -L "$MNT$rs_dst" ] && [ -f "$MNT$rs_dst" ] && rs_ok=true
+      RS_RESULTS="$RS_RESULTS${RS_RESULTS:+,}{\"from\":$(jstr "$rs_src"),\"to\":$(jstr "$rs_dst"),\"mvRC\":$rs_rc,\"verified\":$rs_ok}"
+      if [ "$rs_ok" = true ]; then
+        RS_DONE="$RS_DONE $rs_p"
+      else
+        ERR="mv $rs_src failed (rc=$rs_rc): $(printf '%s' "$RS_OUT" | clean | head -c 160). Renaming the ones already done back."
+        break
+      fi
+    done
+    if [ -n "$ERR" ] && [ -n "$RS_DONE" ]; then
+      for rs_p in $RS_DONE; do
+        rs_pair "$rs_dir" "$rs_p"
+        if mv "$MNT$rs_dst" "$MNT$rs_src" 2>/dev/null && [ -f "$MNT$rs_src" ] && [ ! -e "$MNT$rs_dst" ]; then
+          RS_ROLLED="$RS_ROLLED${RS_ROLLED:+,}$(jstr "$rs_p")"
+        else
+          RS_ROLLFAIL="$RS_ROLLFAIL${RS_ROLLFAIL:+,}$(jstr "$rs_p")"
+        fi
+      done
+    fi
+  fi
+  sync
+  UMOUNT_OUT=$(umount "$MNT" 2>&1); UMOUNT_RC=$?
+}
+report_rename_set() {
+  add action '"rename-set"'
+  add direction "\"$1\""
+  [ -n "$RS_RESULTS" ] && add renames "[$RS_RESULTS]"
+  [ -n "$RS_ROLLED" ] && add rolledBack "[$RS_ROLLED]"
+  [ -n "$RS_ROLLFAIL" ] && add rollbackFailed "[$RS_ROLLFAIL]"
+  [ -n "$UMOUNT_RC" ] && add umountRC "$UMOUNT_RC"
+  if [ -n "$RS_ROLLFAIL" ]; then
+    refuse "$ERR Rolling back ALSO failed for some - the OTA daemons are now in a mixed state; fix by hand from the ramdisk before booting."
+  fi
+  [ -z "$ERR" ] || refuse "$ERR"
+  rs_n=$(( $(printf '%s' "$RS_RESULTS" | grep -o '"verified":true' | wc -l) ))
+  [ "$rs_n" -eq 3 ] 2>/dev/null || refuse "expected 3 verified renames, got $rs_n"
+  [ "$UMOUNT_RC" -eq 0 ] 2>/dev/null || refuse "final umount failed (rc=$UMOUNT_RC): $(printf '%s' "$UMOUNT_OUT" | clean | head -c 200) - APFS may discard the renames (R56.0); read status again before trusting them"
+  add verified true
+  finish true pass
+}
+
+# ---- root-live-fs (rootlive-on / rootlive-off) -------------------------------
+# NVRAM, not the volume: the volume is mounted READ-ONLY only to check that the
+# live volume can boot before pointing the boot at it, and released (the
+# read-only mount has nothing to commit) BEFORE the NVRAM write, so the only
+# thing left mounted when nvram runs is nothing.  "-s" on both the set and the
+# delete: FORCESYNCNOW is what reaches NOR (R59.0/R60; nvram issues its sync
+# at the end of the invocation, so it covers a delete too).  Read back by VALUE.
+do_rootlive() {
+  rl_dir=$1
+  ERR=""; NV_RC=""; NV_OUT=""; RLFS_PRESENT=""; RLFS_VALUE=""
+  have nvram || ERR="nvram tool not on this ramdisk. Nothing was changed."
+  [ -z "$ERR" ] && mount_sysvol ro
+  if [ -z "$ERR" ]; then
+    collect_live
+    if [ "$rl_dir" = on ] && [ "$LIVE_COMPLETE" != true ]; then
+      ERR="the live volume is not complete (usr/libexec entries: ${LIBEXEC_N:-0}, launchd present: $LAUNCHD_PRESENT) - root-live-fs=1 would point the boot at a volume that cannot boot (job 560). Boot the pod normally once, then read status again. Nothing was changed."
+    fi
+  fi
+  sync
+  UMOUNT_OUT=$(umount "$MNT" 2>&1); UMOUNT_RC=$?
+  if [ -z "$ERR" ]; then
+    if [ "$rl_dir" = on ]; then
+      NV_OUT=$(nvram -s "$RLFS=1" 2>&1); NV_RC=$?
+    else
+      NV_OUT=$(nvram -s -d "$RLFS" 2>&1); NV_RC=$?
+    fi
+    read_root_live_fs
+  fi
+}
+report_rootlive() {
+  add action '"nvram"'
+  add variable "\"$RLFS\""
+  add direction "\"$1\""
+  [ -n "$LIBEXEC_N" ] && add libexecCount "$(jnum "$LIBEXEC_N")"
+  [ -n "$LAUNCHD_PRESENT" ] && add launchdPresent "$LAUNCHD_PRESENT"
+  [ -n "$LIVE_COMPLETE" ] && add liveVolumeLooksComplete "$LIVE_COMPLETE"
+  [ -n "$NV_RC" ] && add nvramRC "$NV_RC"
+  [ -n "$NV_OUT" ] && add nvramOutput "$(jstr "$NV_OUT")"
+  [ -n "$RLFS_PRESENT" ] && add readbackPresent "$RLFS_PRESENT"
+  [ "$RLFS_PRESENT" = true ] && add readback "$(jstr "$RLFS_VALUE")"
+  [ -z "$ERR" ] || refuse "$ERR"
+  if [ "$1" = on ]; then
+    [ "$RLFS_PRESENT" = true ] && [ "$RLFS_VALUE" = 1 ] \
+      || refuse "nvram -s $RLFS=1 ran (rc=$NV_RC) but the read-back is '$RLFS_VALUE' (present: $RLFS_PRESENT): $(printf '%s' "$NV_OUT" | clean | head -c 160)"
+  else
+    [ "$RLFS_PRESENT" = false ] \
+      || refuse "nvram -s -d $RLFS ran (rc=$NV_RC) but the variable still reads '$RLFS_VALUE': $(printf '%s' "$NV_OUT" | clean | head -c 160)"
+  fi
+  add verified true
+  finish true pass
+}
+
+# ---- snapshot-delete ---------------------------------------------------------
+do_snapshot_delete() {
+  ERR=""; DEL_RC=""; DEL_OUT=""; GONE=""; SNAPS_AFTER=""
+  mount_sysvol ro
+  if [ -z "$ERR" ]; then
+    is_system_volume || ERR="$VOL does not look like the System volume (no SystemVersion.plist / launchd / usr/libexec). Nothing was changed."
+  fi
+  if [ -z "$ERR" ]; then
+    collect_live
+    [ "$LIVE_COMPLETE" = true ] || ERR="the live volume is not complete (usr/libexec entries: ${LIBEXEC_N:-0}, launchd present: $LAUNCHD_PRESENT) - with the snapshot gone nothing would boot (job 560 vs job 608, R51.0). Boot the pod normally once, then read status again. Nothing was changed."
+  fi
+  if [ -z "$ERR" ]; then
+    [ "$APPLE_N" -eq 1 ] 2>/dev/null || ERR="expected exactly one com.apple.os.update-* snapshot, found $APPLE_N. Nothing was changed."
+  fi
+  if [ -z "$ERR" ] && [ -n "$EXPECT" ] && [ "$EXPECT" != "$SNAP" ]; then
+    ERR="the snapshot on this pod is $SNAP, not the one the app showed ($EXPECT) - another pod, or the state changed. Nothing was changed."
+  fi
+  [ -z "$ERR" ] && mount_sysvol rw
+  if [ -z "$ERR" ]; then
+    # Fresh view after the remount: the name must still be the same one.
+    SNAPS_RW=$(snaputil -l "$MNT" 2>&1 | clean)
+    if printf '%s\n' "$SNAPS_RW" | grep -q -x -F -e "$SNAP"; then
+      DEL_OUT=$(snaputil -d "$SNAP" "$MNT" 2>&1); DEL_RC=$?
+      SNAPS_AFTER=$(snaputil -l "$MNT" 2>&1 | clean)
+      GONE=true; printf '%s\n' "$SNAPS_AFTER" | grep -q -x -F -e "$SNAP" && GONE=false
+    else
+      ERR="$SNAP was not in the snapshot list after the read-write remount. Nothing was changed."
+    fi
+  fi
+  sync
+  UMOUNT_OUT=$(umount "$MNT" 2>&1); UMOUNT_RC=$?
+}
+report_snapshot_delete() {
+  add action '"snapshot-delete"'
+  [ -n "$SNAP" ] && add snapshot "$(jstr "$SNAP")"
+  [ -n "$LIBEXEC_N" ] && add libexecCount "$(jnum "$LIBEXEC_N")"
+  [ -n "$LAUNCHD_PRESENT" ] && add launchdPresent "$LAUNCHD_PRESENT"
+  [ -n "$LIVE_COMPLETE" ] && add liveVolumeLooksComplete "$LIVE_COMPLETE"
+  [ -n "$DEL_RC" ] && add deleteRC "$DEL_RC"
+  [ -n "$DEL_OUT" ] && add deleteOutput "$(jstr "$DEL_OUT")"
+  [ -n "$GONE" ] && add snapshotGone "$GONE"
+  [ -n "$SNAPS_AFTER" ] && add snapshotsAfter "$(printf '%s\n' "$SNAPS_AFTER" | lines_json 20)"
+  [ -n "$UMOUNT_RC" ] && add umountRC "$UMOUNT_RC"
+  [ -z "$ERR" ] || refuse "$ERR"
+  [ "${DEL_RC:-1}" -eq 0 ] 2>/dev/null || refuse "snaputil -d failed (rc=$DEL_RC): $(printf '%s' "$DEL_OUT" | clean | head -c 200)"
+  [ "$GONE" = true ] || refuse "$SNAP is still listed after the delete"
+  [ "$UMOUNT_RC" -eq 0 ] 2>/dev/null || refuse "final umount failed (rc=$UMOUNT_RC): $(printf '%s' "$UMOUNT_OUT" | clean | head -c 200) - APFS may discard the delete (R56.0); read status again before trusting it"
+  add verified true
+  finish true pass
+}
+
+# ---- dispatch -----------------------------------------------------------------
+case "$MODE" in
+  status)          do_status ;;
+  oblit-off)       do_rename "$OBLIT" "$OBLIT$BACKUP_SUFFIX"; report_rename "$OBLIT" "$OBLIT$BACKUP_SUFFIX" ;;
+  oblit-on)        do_rename "$OBLIT$BACKUP_SUFFIX" "$OBLIT"; report_rename "$OBLIT$BACKUP_SUFFIX" "$OBLIT" ;;
+  msu-off)         do_rename "$MSU" "$MSU$BACKUP_SUFFIX"; report_rename "$MSU" "$MSU$BACKUP_SUFFIX" ;;
+  msu-on)          do_rename "$MSU$BACKUP_SUFFIX" "$MSU"; report_rename "$MSU$BACKUP_SUFFIX" "$MSU" ;;
+  ota-off)         do_rename_set off "$SUCTRL" "$SWUPD" "$MASSET"; report_rename_set off ;;
+  ota-on)          do_rename_set on "$SUCTRL" "$SWUPD" "$MASSET"; report_rename_set on ;;
+  rootlive-on)     do_rootlive on; report_rootlive on ;;
+  rootlive-off)    do_rootlive off; report_rootlive off ;;
+  snapshot-delete) do_snapshot_delete; report_snapshot_delete ;;
+esac
+refuse "mode '$MODE' produced no report"

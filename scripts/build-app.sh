@@ -52,7 +52,22 @@ cp "$ROOT/nicotine/prebuilt/0x7000.im4m" "$APP/Contents/Resources/nicotine-0x700
 if [ -d "$ROOT/scripts/ssh-ramdisk-overlay" ]; then
   cp -R "$ROOT/scripts/ssh-ramdisk-overlay" "$APP/Contents/Resources/ssh-ramdisk-overlay"
 fi
+# The 13.4.8 (17M61) build recipe: the user's own makeipsw13.sh and
+# ota_payload_extract.py. The 17M61 keys and the patched asr are private and
+# are NOT here; the app reads them from ~/homepod/multipod/makeipsw13 (or
+# ~/makeipsw13, or Application Support/makeipsw13). See docs/firmware-13.4.8.md.
+if [ -d "$ROOT/tools/makeipsw13" ]; then
+  mkdir -p "$APP/Contents/Resources/makeipsw13"
+  cp "$ROOT/tools/makeipsw13/makeipsw13.sh" "$ROOT/tools/makeipsw13/ota_payload_extract.py" "$APP/Contents/Resources/makeipsw13/"
+  chmod 755 "$APP/Contents/Resources/makeipsw13/"*
+fi
 cp "$ROOT/scripts/patches/gaster-ecid.patch" "$APP/Contents/Resources/gaster-ecid.patch"
+# Our own iBoot boot-log tag tables (BootLogDecoder reads them from here).
+# These are analysis of ours, not Apple's files: tag, source line and the
+# address that emits it. See Sources/HomePodRestoreCore/BootLogDecoder.swift.
+if [ -d "$ROOT/Resources/bootlog" ]; then
+  cp -R "$ROOT/Resources/bootlog" "$APP/Contents/Resources/bootlog"
+fi
 
 # App icon from Resources/AppIcon.png (1024×1024)
 if [ -f "$ROOT/Resources/AppIcon.png" ]; then

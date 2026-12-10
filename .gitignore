@@ -52,3 +52,11 @@ __pycache__/
 nicotine/kernel/work/
 docs/knowledge-transfer.md
 docs/knowledge-transfer.md
+
+# Apple signing tickets and the ledger beside them. A ticket belongs to the one
+# HomePod it was made for (its ECID is inside) and lives in
+# ~/Library/Application Support/HomePod Hospital/Tickets -- see
+# docs/ticket-vault.md. Never committed, wherever a copy ends up.
+*.shsh2
+*.shsh2.suspect
+ticket-ledger.json

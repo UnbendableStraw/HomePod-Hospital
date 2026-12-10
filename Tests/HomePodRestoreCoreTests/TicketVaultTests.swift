@@ -2,9 +2,10 @@ import XCTest
 @testable import HomePodRestoreCore
 
 final class TicketVaultTests: XCTestCase {
-    private func firmware(_ version: String, _ build: String, signed: Bool, type: String? = nil, prereq: String? = nil) -> IPSWMeFirmware {
+    private func firmware(_ version: String, _ build: String, signed: Bool, type: String? = nil,
+                          prereq: String? = nil, url: String? = nil) -> IPSWMeFirmware {
         IPSWMeFirmware(identifier: "AudioAccessory1,1", buildid: build, version: version,
-                       url: URL(string: "https://example.invalid/\(build).zip")!, filesize: 1, signed: signed,
+                       url: URL(string: url ?? "https://example.invalid/\(build).zip")!, filesize: 1, signed: signed,
                        releasedate: nil, prerequisitebuildid: prereq, releasetype: type, sha256sum: nil)
     }
 
@@ -26,6 +27,36 @@ final class TicketVaultTests: XCTestCase {
         XCTAssertLessThanOrEqual(TicketVault.candidates(ipsws: (0..<20).map { firmware("18.\($0)", "22K\($0)", signed: true) }, otas: []).count, TicketVault.limit)
     }
 
+    /// The failure this exists for: api.ipsw.me serves 17M61's full OTA as
+    /// plain `http://updates-http.cdn-apple.com/…` (checked live on
+    /// 2026-12-05), and because ipsw.me *does* list 17M61 the hand-checked
+    /// HTTPS address in `pinned` was never reached. App Transport Security then
+    /// refused the manifest fetch, so the one old build this whole vault exists
+    /// to preserve could not be banked at all — with nothing but a line in the
+    /// ledger to show for it. A build in both lists must still come out HTTPS.
+    func testCandidatesNeverAskOverPlainHTTP() {
+        let path = "/2020SummerFCS/patches/061-92130/8A16C3EF-C092-49F3-B488-2E650E15A31E"
+            + "/com_apple_MobileAsset_SoftwareUpdate/4a4b05d1ce655293d7bbea24141c2fc9c0695cd4.zip"
+        let otas = [firmware("9.9.13.4.8", "17M61", signed: true, url: "http://updates-http.cdn-apple.com" + path)]
+        let list = TicketVault.candidates(ipsws: [], otas: otas)
+        XCTAssertEqual(list.map(\.build), ["17M61"], "17M61 is in ipsw.me's list and pinned: once, either way")
+        XCTAssertEqual(list[0].url.scheme, "https", "ATS would refuse this and 17M61 could never be banked")
+        XCTAssertEqual(list[0].url.absoluteString, "https://updates.cdn-apple.com" + path)
+        XCTAssertEqual(list[0].url, TicketVault.pinned[0].url, "the same asset as the hand-checked pinned address")
+        // The pinned address is used unchanged when ipsw.me stops listing the build.
+        XCTAssertEqual(TicketVault.candidates(ipsws: [], otas: [])[0].url, TicketVault.pinned[0].url)
+
+        // That one host pair and nothing else: an unchecked plain-HTTP host is
+        // left to fail loudly rather than quietly fetch the wrong thing
+        // (https://appldnld.apple.com answers 404, so "upgrading" it would break it).
+        let other = URL(string: "http://appldnld.apple.com/ios11.3/x.zip")!
+        XCTAssertEqual(TicketVault.secureURL(other), other)
+        XCTAssertEqual(TicketVault.secureURL(TicketVault.pinned[0].url), TicketVault.pinned[0].url)
+        // Query and percent-encoding survive the rewrite.
+        XCTAssertEqual(TicketVault.secureURL(URL(string: "http://updates-http.cdn-apple.com/a%20b.zip?x=1")!).absoluteString,
+                       "https://updates.cdn-apple.com/a%20b.zip?x=1")
+    }
+
     func testNamesAndArguments() {
         let vault = TicketVault(directory: URL(fileURLWithPath: "/tmp/Tickets"), tsschecker: URL(fileURLWithPath: "/bin/tsschecker"))
         let fw = TicketVault.Firmware(version: "13.4.8", build: "17M61", url: URL(string: "https://example.invalid/a.zip")!)
@@ -33,7 +64,37 @@ final class TicketVaultTests: XCTestCase {
         XCTAssertEqual(vault.ticketFile(ecid: 0x1A2B3C4D5E6F, firmware: fw).path, "/tmp/Tickets/00001A2B3C4D5E6F/13.4.8-17M61.shsh2")
         XCTAssertEqual(vault.manifestFile(for: fw).path, "/tmp/Tickets/Manifests/BuildManifest-13.4.8-17M61.plist")
         XCTAssertEqual(vault.arguments(ecid: 0x1A2B3C4D5E6F, manifest: URL(fileURLWithPath: "/m.plist"), output: URL(fileURLWithPath: "/o.part")),
-                       ["-d", "AudioAccessory1,1", "-B", "b238aap", "-m", "/m.plist", "-e", "00001A2B3C4D5E6F", "-s/o.part"])
+                       ["-d", "AudioAccessory1,1", "-B", "b238aap", "-m", "/m.plist", "-e", "00001A2B3C4D5E6F",
+                        "-g", "0x726174736d686974", "-s/o.part"])
+    }
+
+    /// `-g` is the whole difference between a ticket that can restore a pod
+    /// and one that can only boot it tethered, so it is asserted on its own.
+    func testArgumentsPinTheGenerator() {
+        let vault = TicketVault(directory: URL(fileURLWithPath: "/tmp/Tickets"),
+                                tsschecker: URL(fileURLWithPath: "/bin/tsschecker"))
+        let args = vault.arguments(ecid: 0x24EA009A60A6, manifest: URL(fileURLWithPath: "/m.plist"),
+                                   output: URL(fileURLWithPath: "/o.part"))
+        guard let flag = args.firstIndex(of: "-g") else { return XCTFail("no -g: the ticket would be tethered-only") }
+        XCTAssertEqual(args[flag + 1], TicketVault.generator)
+        XCTAssertEqual(TicketVault.generator, "0x726174736d686974")
+
+        // The nonce Apple is asked to sign for: SHA1 of the generator's eight
+        // bytes, little-endian. This is the value measured in the two blobs
+        // banked by hand on 2026-12-01 (FINDINGS R341.3).
+        XCTAssertEqual(TicketVault.expectedBootNonce(for: TicketVault.generator).map(FirmwareHash.hex),
+                       "f757d3b21c2ac97cf29af67cc01cb0713f041432")
+        // A generator a pod could never hold is rejected rather than trusted.
+        XCTAssertNil(TicketVault.expectedBootNonce(for: "0x123"))
+        XCTAssertNil(TicketVault.expectedBootNonce(for: "nonsense"))
+
+        // An overridden generator is the one that gets sent.
+        let own = TicketVault(directory: URL(fileURLWithPath: "/tmp/Tickets"),
+                             tsschecker: URL(fileURLWithPath: "/bin/tsschecker"),
+                             generator: "0x1111111111111111")
+        let ownArgs = own.arguments(ecid: 0x24EA009A60A6, manifest: URL(fileURLWithPath: "/m.plist"),
+                                    output: URL(fileURLWithPath: "/o.part"))
+        XCTAssertEqual(ownArgs.firstIndex(of: "-g").map { ownArgs[$0 + 1] }, "0x1111111111111111")
     }
 
     func testOutcome() {

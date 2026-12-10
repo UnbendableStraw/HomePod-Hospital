@@ -1,0 +1,18 @@
+# tag	subsystem label (our analysis, from strings in the emitting functions)	seen in
+1766514c6672593	NAND/ASP partition + bdev registration (asp_nand, asp_llb, asp_effaceable, nand_syscfg, paniclog)	iBoot 5540/11881/13822
+503b7933ad51055	OS update / live root filesystem (com.apple.os.update-, root-live-fs)	iBoot 13822 only (new)
+3974bfd3d441da3	iBoot main boot task + banner (one-time-boot-command, delay-recovery-image)	LLB + iBoot, all builds
+3b9107561aef41e	APFS volume-role selection (Hardware / Recovery / Update / xART)	iBoot 13822 only
+7ab90c923dae682	boot-command / boot policy (boot-breadcrumbs, recovery-boot-mode, system-volume-auth-blob)	LLB + iBoot, all builds
+3bdace14b1a9a68	kernel load + boot-args assembly (Kernel-mach_header, __PRELINK_TEXT, recovery-boot-args, sep-boot-slot)	iBoot 11881
+a60aa294185a059	SysCfg keybag (syscfg-keybag-ids)	iBoot 5540/11881/13822
+e51893b627f0e6e	power / battery (power-off simulation, battery-force-boot)	LLB + iBoot, all builds
+8d3ff3cd3759614	memory map / region allocation (region-base, region-size, vm-base, vm-size)	iBoot 5540/11881/13822
+acd0d4e3949a959	(unlabelled - single LLB-13822 site, no string xrefs)	LLB 13822
+eaa42379f549cbe	(unlabelled - LLB + iBoot, no string xrefs)	LLB + iBoot, all builds
+3f29a2871f24e38	anc_firmware image registry - emits the "image: bdev type <4cc> offset/len" lines	LLB 11881/13822
+89bd92a70b8b9f1	(unlabelled - LLB + iBoot 11881/13822)	LLB + iBoot 11881/13822
+089994699affdef	boot-object-manifests / secure-boot-hashes	iBoot 11881/13822
+3b51ad5ff75856c	asp_nand driver	iBoot 5540/11881/13822
+ee37000f60f2e6c	(unlabelled - iBoot 11881/13822)	iBoot 11881/13822
+78faf5021313e82	UNKNOWN - no match in any build we hold; new source file in iBoot-15387	iBoot 15387 only

@@ -68,6 +68,11 @@ struct SysCfgSheet: View {
             Text("Writing serial \(d.serialNumber ?? "?"), Wi-Fi \(d.wifiMAC ?? "?"), BT \(d.bluetoothMAC ?? "?") — then reading back to verify.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
+        if current.kind == .restore {
+            // Item 12: a 128 KiB dump is the SysCfg container, not the whole element.
+            Label(SysCfgBackupFile.restoreCaveat, systemImage: "exclamationmark.triangle")
+                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+        }
         logTail
     }
 
@@ -186,6 +191,8 @@ struct SysCfgSheet: View {
                     .font(.caption).foregroundStyle(.orange)
             }
         }
+        Text("A saved dump is the 128 KiB SysCfg container (what ioreg exposes), not the whole 0x24000 nand_syscfg element — there is no ramdisk route to the element's first 0x4000 bytes today.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: restore done
@@ -196,6 +203,8 @@ struct SysCfgSheet: View {
         if let data { fieldBox(data) }
         Text("The replacement chip now carries the unit's original identity, and read back identical to the dump. Unplug power to leave the ramdisk.")
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text("What was written is the 128 KiB SysCfg container. " + SysCfgBackupFile.restoreCaveat)
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: shared field box

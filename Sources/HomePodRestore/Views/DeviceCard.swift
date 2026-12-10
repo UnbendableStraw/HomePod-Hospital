@@ -38,6 +38,12 @@ struct DeviceHeader: View {
                         Text("ID …" + String(format: "%016llX", ecid).suffix(6))
                             .help("ECID " + String(format: "0x%016llX", ecid))
                     }
+                    // A booted pod has no ECID on USB; its 40-hex UDID is the serial (R46.3).
+                    if let short = device?.udidShort {
+                        Text("•")
+                        Text("UDID " + short)
+                            .help("UDID " + (device?.udid ?? ""))
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -61,6 +67,20 @@ struct IdleDeviceCard: View {
                 dfuContent
             case .recovery:
                 Text("This HomePod is in recovery mode.").font(.callout)
+                // One-click exit (RecoveryControl: setenv auto-boot true, saveenv, reset).
+                HStack {
+                    Button { model.leaveRecovery(on: device) } label: {
+                        Label("Leave recovery", systemImage: "arrow.uturn.forward")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.recovery?.running == true)
+                    if let st = model.recovery, st.locationID == device.locationID {
+                        if st.running { ProgressView().controlSize(.small) }
+                        Text(st.error ?? st.phase).font(.caption).foregroundStyle(st.error == nil ? Color.secondary : Color.red)
+                    }
+                }
+                Text("Sets NVRAM auto-boot=true, saves it and resets; the HomePod boots audioOS (keep it right-side up).")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text(DFUInstructions.fromRunning)
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -68,6 +88,17 @@ struct IdleDeviceCard: View {
                                blocker: { model.blocker(for: $0, kind: .restore) },
                                start: { model.startJob(.restore, on: $0) })
                     .controlSize(.small)
+            case .audioOS:
+                Text("This HomePod is running audioOS and talking to this Mac over USB.").font(.callout)
+                Text("Its UDID is in the USB serial, so the Device Log page can watch its log and pull its crash "
+                     + "reports, and NAND health can be read below. To restore it: " + DFUInstructions.fromRunning)
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                DFUGuideButton(action: "Restore", preferredLocation: device.locationID,
+                               blocker: { model.blocker(for: $0, kind: .restore) },
+                               start: { model.startJob(.restore, on: $0) })
+                    .controlSize(.small)
+                NANDHealthSection(device: device)
             case .restore, .unknown:
                 Text("This HomePod is running (not in DFU mode).").font(.callout)
                 Text("To restore it: " + DFUInstructions.fromRunning)
@@ -89,6 +120,16 @@ struct IdleDeviceCard: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            // A 0-byte "baseline" was once mistaken for a backup on the bench
+            // (R55.4); refuse it before the model even sees it.
+            let verdict = SysCfgBackupFile.inspect(at: url)
+            guard verdict.isUsable else {
+                let alert = NSAlert()
+                alert.messageText = "That file can't be used as a SysCfg backup"
+                alert.informativeText = verdict.summary
+                alert.runModal()
+                return
+            }
             model.restoreSysCfg(on: device, from: url)
         }
     }
@@ -454,6 +495,13 @@ struct JobCard: View {
             .font(.callout)
             Text("Tip: after setup, let the HomePod update itself from the Home app.")
                 .font(.caption).foregroundStyle(.secondary)
+            if state.job.firmware?.info.buildVersion == IPSWBuilder13.build {
+                // R47.0 / R51.0: a 13.4.8 pod with network OTA'd itself to
+                // 24K157 in 17 minutes. For a research pod the tip above is
+                // the wrong advice, so say the opposite right under it.
+                Banner(icon: "wifi.slash", text: IPSWBuilder13.researchNote, tint: .orange)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
             HardwareSummary(hardware: snap.hardware)
         case .quickCheck:
             Label("Quick check passed", systemImage: "checkmark.circle.fill")

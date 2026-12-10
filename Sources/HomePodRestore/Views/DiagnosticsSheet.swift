@@ -97,8 +97,11 @@ struct DiagnosticsSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
 
-        if let raw = bundle.panicLog, let panic = PanicLogReport.decode(raw) {
-            panicView(panic)
+        // R46.5 / R57.3: 0 bytes = failed read, all-zero = nothing recorded;
+        // only a decodable blob is a panic.
+        switch PanicLogReport.classify(bundle.panicLog) {
+        case .report(let panic): panicView(panic)
+        case let other: Label(other.summary, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
         }
 
         if !bundle.notes.isEmpty {
@@ -108,7 +111,7 @@ struct DiagnosticsSheet: View {
         }
 
         if (bundle.panicLog?.isEmpty ?? true) && (bundle.ioregText?.isEmpty ?? true) {
-            Text("Nothing to save — an empty panic device usually means the pod hasn't panicked (a good sign).")
+            Text("Nothing to save. " + PanicLogReport.classify(bundle.panicLog).summary)
                 .font(.caption).foregroundStyle(.secondary)
         } else {
             Button { save(bundle) } label: { Label("Save diagnostics…", systemImage: "square.and.arrow.down") }

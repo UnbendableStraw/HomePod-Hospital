@@ -117,6 +117,23 @@ public struct NicotineStartup: Sendable {
     }
 
     /// Turns "DFU at every power-up" on or off; the answer is the new state.
+    ///
+    /// Not atomic, and nothing on the pod can make it so (docs/settings-area-atomicity.md).
+    /// The switch rewrites the first boot loader (LLB) in its own NAND area,
+    /// and the power-cut tests of Nov 23–24 showed how that controller
+    /// writes: it drops the old element the moment a write starts and the new
+    /// content appears piece by piece, so a cut during the write leaves the
+    /// area empty or half-written — "two copies in one area" protect nothing,
+    /// and a write that does not start at sector 0 is refused, so there is no
+    /// second slot either (that is why Nicotine's nvstore v4 keeps ONE copy
+    /// per kind). For the LLB that window is the ~0.5 s this call takes; a cut
+    /// inside it means ROM DFU at every power-up and `off` can't rebuild the
+    /// loader. The app's answer is a copy: `saveLLB(to:)` fetches the loader
+    /// as it is on the flash BEFORE the switch is thrown (see
+    /// `AppModel.setNicotineDFUAtPowerUp`), and `off --from-file` / a restore
+    /// puts it back. The pod-side `status` reports `.unknown` when the first
+    /// bytes on the flash are neither a working loader nor one this switch
+    /// turned off — the signature of exactly that interrupted write.
     public func setDFUAtPowerUp(_ on: Bool) async throws -> Status {
         try Self.parseStatus(try await send(on ? .dfuOn : .dfuOff))
     }

@@ -26,15 +26,30 @@ struct HealthView: View {
                         }
                         Text("Storage (NAND) is tested during a full restore — if it fails, the Restore screen will say so in plain words.")
                             .font(.caption).foregroundStyle(.secondary)
+                        Text("“Inspect installed OS” reads which build is really on the HomePod, whether it boots from Apple's snapshot or the live volume, its update history, and whether it is stuck erasing itself in setup. “Back up boot chain” copies iBoot, LLB and the device trees off its flash and keeps its installed signing ticket. Both are read-only.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
 
                     BootedPodCard()
+                    // Recovery parking/unparking and the research switches for a pod
+                    // already booted into the ramdisk (both Advanced-only).
+                    RecoverySection.booted
+                    if model.showAdvanced {
+                        ResearchPodSection(target: .booted)
+                    }
 
                     let dfu = model.devices
                     if dfu.isEmpty {
                         ConnectionGuide()
                     } else {
-                        ForEach(dfu) { d in HealthDeviceCard(device: d) }
+                        ForEach(dfu) { d in
+                            HealthDeviceCard(device: d)
+                            // Renders nothing unless the pod is in DFU or recovery.
+                            RecoverySection(device: d)
+                            if model.showAdvanced && d.mode == .dfu {
+                                ResearchPodSection(target: .dfu(d))
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 24)
@@ -43,6 +58,12 @@ struct HealthView: View {
         }
         .sheet(item: $model.fullDiag) { state in
             DiagnosticsReportSheet(state: state)
+        }
+        .sheet(item: $model.bootChain) { state in
+            BootChainSheet(state: state)
+        }
+        .sheet(item: $model.installed) { state in
+            InstalledBuildSheet(state: state)
         }
     }
 }
@@ -68,15 +89,14 @@ struct HealthDeviceCard: View {
                     }
 
                     HealthChecklist(device: device, snapshot: slot?.job?.snapshot)
+                    if let ib = device.iboot, ib.cpid != nil {
+                        DFUBannerSection(report: ib.bannerReport)
+                    }
                     HStack {
                         Button("Quick check") { model.startJob(.quickCheck, on: device) }
                             .disabled(model.blocker(for: device, kind: .quickCheck) != nil)
                         Button("Boot test") { model.startJob(.bootTest, on: device) }
                             .disabled(model.blocker(for: device, kind: .bootTest) != nil)
-                        Button("Pull diagnostics") { model.pullDiagnostics(on: device) }
-                            .disabled(device.iboot?.ecid == nil || model.diag?.running == true)
-                        Button("Full diagnostics") { model.runFullDiagnostics(on: device) }
-                            .disabled(device.mode != .dfu || device.iboot?.ecid == nil || model.fullDiag?.running == true)
                         DFUGuideButton(action: "Quick check or Boot test", preferredLocation: device.locationID)
                             .buttonStyle(.bordered)
                         if let b = model.blocker(for: device, kind: .bootTest) {
@@ -84,6 +104,22 @@ struct HealthDeviceCard: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    // Read-only looks at the pod over the SSH ramdisk (the app boots it).
+                    let ramdiskBusy = model.diag?.running == true || model.fullDiag?.running == true
+                        || model.installed?.running == true || model.bootChain?.running == true
+                    HStack {
+                        Button("Pull diagnostics") { model.pullDiagnostics(on: device) }
+                            .disabled(device.iboot?.ecid == nil || ramdiskBusy)
+                        Button("Full diagnostics") { model.runFullDiagnostics(on: device) }
+                            .disabled(device.mode != .dfu || device.iboot?.ecid == nil || ramdiskBusy)
+                        Button("Inspect installed OS") { model.inspectInstalled(on: device) }
+                            .disabled(device.mode != .dfu || device.iboot?.ecid == nil || ramdiskBusy)
+                            .help("Read-only. Which build is really installed, whether it boots from Apple's snapshot or the live volume, the ota-* update history, and the obliteration / setup state.")
+                        Button("Back up boot chain") { model.backUpBootChain(on: device) }
+                            .disabled(device.mode != .dfu || device.iboot?.ecid == nil || ramdiskBusy)
+                            .help("Read-only. Copies iBoot, LLB and the device trees off the HomePod's own flash and keeps its installed signing ticket in the Ticket Vault — no Apple server needed.")
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -374,6 +410,16 @@ struct BootedPodCard: View {
                     Label("Full diagnostics", systemImage: "list.clipboard")
                 }
                 .buttonStyle(.bordered)
+                Button { model.inspectInstalledBooted() } label: {
+                    Label("Inspect installed OS", systemImage: "internaldrive")
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.installed?.running == true)
+                Button { model.backUpBootChainBooted() } label: {
+                    Label("Back up boot chain", systemImage: "externaldrive.badge.checkmark")
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.bootChain?.running == true)
                 if model.showAdvanced {
                     Button { model.readSysCfgBooted() } label: {
                         Label("Read SysCfg", systemImage: "number.square")
@@ -383,7 +429,7 @@ struct BootedPodCard: View {
                     }
                 }
             }
-            Text("Read-only diagnostics are always available. Read SysCfg appears with Advanced enabled.")
+            Text("Read-only diagnostics, the installed-OS inspector and the boot-chain backup are always available. Read SysCfg appears with Advanced enabled.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -394,6 +440,16 @@ struct BootedPodCard: View {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
+            // A 0-byte "baseline" was once mistaken for a backup on the bench
+            // (R55.4); refuse it before the model even sees it.
+            let verdict = SysCfgBackupFile.inspect(at: url)
+            guard verdict.isUsable else {
+                let alert = NSAlert()
+                alert.messageText = "That file can't be used as a SysCfg backup"
+                alert.informativeText = verdict.summary
+                alert.runModal()
+                return
+            }
             model.restoreSysCfgBooted(from: url)
         }
     }

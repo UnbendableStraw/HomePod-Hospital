@@ -366,9 +366,20 @@ extension AppModel {
                                    log: [], dump: nil, done: false, error: "Couldn't read that dump file.", running: false)
             return
         }
+        // What is this file? A 0-byte "baseline" was once taken for a backup on
+        // the bench (R55.4); a 128 KiB file is the container only, not the whole
+        // 0x24000 nand_syscfg element (its container sits at 0x4000). Refuse
+        // the first outright, and say the second out loud before writing.
+        let verdict = SysCfgBackupFile.inspect(data)
+        guard verdict.isUsable, let blob = SysCfgBackupFile.container(in: data) else {
+            syscfg = SysCfgUIState(locationID: loc, ecid: ecid, kind: .restore, phase: .working,
+                                   log: [], dump: nil, done: false,
+                                   error: "Not restoring from \(url.lastPathComponent): " + verdict.summary, running: false)
+            return
+        }
         // Validate before touching hardware — the write is verbatim, so a bad
         // dump must never reach the chip.
-        let parsed = SysCfgParser.parse(data)
+        let parsed = SysCfgParser.parse(blob)
         guard parsed.looksValid, parsed.hasEssentials else {
             let why = parsed.looksValid
                 ? "This dump is missing required identity fields (serial / Wi-Fi / Bluetooth) — not safe to write."
@@ -386,7 +397,8 @@ extension AppModel {
         }
 
         syscfg = SysCfgUIState(locationID: loc, ecid: ecid, kind: .restore, phase: .unlocking,
-                               log: ["Ensure the HomePod is right-side up — it will reboot during this process."],
+                               log: ["Ensure the HomePod is right-side up — it will reboot during this process.",
+                                     "Backup file: " + verdict.summary],
                                dump: parsed, done: false, error: nil, running: true)
         syscfgTask?.cancel()
         syscfgTask = Task { [weak self] in
@@ -414,7 +426,16 @@ extension AppModel {
                                    log: [], dump: nil, done: false, error: "Couldn't read that dump file.", running: false)
             return
         }
-        let parsed = SysCfgParser.parse(data)
+        // Same gate as restoreSysCfg(on:from:): refuse a 0-byte file, use the
+        // 128 KiB container of whatever was given, and say what it was.
+        let verdict = SysCfgBackupFile.inspect(data)
+        guard verdict.isUsable, let blob = SysCfgBackupFile.container(in: data) else {
+            syscfg = SysCfgUIState(locationID: 0, ecid: 0, kind: .restore, phase: .working,
+                                   log: [], dump: nil, done: false,
+                                   error: "Not restoring from \(url.lastPathComponent): " + verdict.summary, running: false)
+            return
+        }
+        let parsed = SysCfgParser.parse(blob)
         guard parsed.looksValid, parsed.hasEssentials else {
             let why = parsed.looksValid
                 ? "This dump is missing required identity fields (serial / Wi-Fi / Bluetooth) — not safe to write."
@@ -424,7 +445,7 @@ extension AppModel {
             return
         }
         syscfg = SysCfgUIState(locationID: 0, ecid: 0, kind: .restore, phase: .connecting,
-                               log: [], dump: parsed, done: false, error: nil, running: true)
+                               log: ["Backup file: " + verdict.summary], dump: parsed, done: false, error: nil, running: true)
         let controller = preBootedController()
         syscfgTask?.cancel()
         syscfgTask = Task { [weak self] in
@@ -722,6 +743,10 @@ extension AppModel {
                     try text.data(using: .utf8)?.write(to: base.appendingPathComponent("paniclog.txt"), options: .atomic)
                 }
             }
+            // R46.5 / R57.3: 0 bytes is a failed read, all-zero is "nothing
+            // recorded" — write the classification next to the bytes.
+            try PanicLogReport.classify(bundle.panicLog).summary.data(using: .utf8)?
+                .write(to: base.appendingPathComponent("paniclog-status.txt"), options: .atomic)
             if let t = bundle.ioregText, !t.isEmpty {
                 try t.data(using: .utf8)?.write(to: base.appendingPathComponent("ioreg.txt"), options: .atomic)
             }

@@ -115,8 +115,12 @@ public final class FullDiagnosticsController: @unchecked Sendable {
         var pushFailure: String?
         if !scripts.isEmpty {
             if Task.isCancelled { return .failed("Diagnostics were cancelled.") }
-            if case .failed(_, let message) = await pushDiagnosticScripts(scripts, via: shell, onLog: onLog) {
-                pushFailure = message
+            // Linted first: a script that breaks the ramdisk rules stays on
+            // the Mac (RamdiskScriptLint, docs/ramdisk-script-rules.md).
+            switch await pushDiagnosticScripts(scripts, via: shell, lintBeforePush: true, onLog: onLog) {
+            case .failed(_, let message): pushFailure = message
+            case .rejected(_, let names): pushFailure = "these scripts failed the ramdisk script rules and were not copied: \(names.joined(separator: ", "))"
+            default: break
             }
         }
 
@@ -177,6 +181,11 @@ public final class FullDiagnosticsController: @unchecked Sendable {
         case pushed([String])
         /// The push didn't complete. `pushed` lists what did land.
         case failed(pushed: [String], message: String)
+        /// The `rejected` scripts were NOT copied because they break the
+        /// ramdisk script rules (`RamdiskScriptLint`, docs/ramdisk-script-rules.md);
+        /// their findings are in the log. `pushed` is what did go (or was
+        /// already there from an earlier run on this boot).
+        case rejected(pushed: [String], rejected: [String])
     }
 
     /// How many times one script is tried before the push gives up.
@@ -214,15 +223,51 @@ public final class FullDiagnosticsController: @unchecked Sendable {
     ///
     /// Never throws: a failure is logged and returned, and the caller carries
     /// on (the affected tools then report that they are missing).
+    ///
+    /// With `lintBeforePush` every script is first checked against the
+    /// ramdisk script rules (`RamdiskScriptLint`: PATH first, no absent tools,
+    /// no here-documents, targeted ioreg only, bounded walks, nothing that
+    /// touches disk1s2 / snapshots / NVRAM wholesale — R47.3, R56.8, R57.9).
+    /// A script with errors is NOT pushed; the findings go to the log and the
+    /// result is `.rejected`. On by default (the lint is the point); a test
+    /// that pushes deliberately rule-breaking fragments passes `false`.
     @discardableResult
     public static func pushDiagnosticScripts(_ scripts: [DiagScript],
                                              via shell: RamdiskShell,
+                                             lintBeforePush: Bool = true,
                                              onLog: @escaping @Sendable (String) -> Void = { _ in }) async -> ScriptPush {
-        let usable = scripts.filter { $0.hasSafeName && !$0.content.isEmpty }
+        var usable = scripts.filter { $0.hasSafeName && !$0.content.isEmpty }
         for skipped in scripts where !(skipped.hasSafeName && !skipped.content.isEmpty) {
             onLog("not pushing \"\(skipped.name)\" — \(skipped.content.isEmpty ? "it is empty" : "unexpected file name").")
         }
-        guard !usable.isEmpty else { return .notNeeded }
+
+        // The rules, enforced: a script that would hang the pod, lose a
+        // session or fail silently never leaves the Mac. The ramdisk's own
+        // copy of that script (if it has one) runs in its place, exactly as it
+        // would have had the push failed, so a rejection is loud in the log.
+        var rejected: [String] = []
+        if lintBeforePush {
+            var passing: [DiagScript] = []
+            for script in usable {
+                let findings = RamdiskScriptLint.lint(String(decoding: script.content, as: UTF8.self), name: script.name)
+                let errors = RamdiskScriptLint.errors(in: findings)
+                if errors.isEmpty {
+                    passing.append(script)
+                } else {
+                    rejected.append(script.name)
+                    onLog("not pushing \(script.name) — it breaks the ramdisk script rules (docs/ramdisk-script-rules.md); the pod's own copy, if its ramdisk has one, runs instead:")
+                    for finding in errors.prefix(8) { onLog("  " + finding.description) }
+                    if errors.count > 8 { onLog("  … and \(errors.count - 8) more") }
+                }
+            }
+            usable = passing
+        }
+        guard !usable.isEmpty else {
+            if !rejected.isEmpty {
+                return .failed(pushed: [], message: "none of the diagnostic scripts passed the ramdisk script rules (\(rejected.joined(separator: ", "))) — nothing was copied to the pod.")
+            }
+            return .notNeeded
+        }
 
         // 1. What does the ramdisk have, and what did an earlier run push?
         let check: String
@@ -238,6 +283,7 @@ public final class FullDiagnosticsController: @unchecked Sendable {
         var lacking: [String] = []
         var directory = ""
         var remounted = false
+        var tmpfs = false
         for raw in check.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix(DiagCommands.haveMarkerPrefix) {
@@ -248,6 +294,8 @@ public final class FullDiagnosticsController: @unchecked Sendable {
                 directory = String(line.dropFirst(DiagCommands.dirMarkerPrefix.count)).trimmingCharacters(in: .whitespaces)
             } else if line == DiagCommands.remountMarker {
                 remounted = true
+            } else if line == DiagCommands.tmpfsMarker {
+                tmpfs = true
             } else if line.hasPrefix(DiagCommands.lackMarkerPrefix) {
                 lacking.append(String(line.dropFirst(DiagCommands.lackMarkerPrefix.count)).trimmingCharacters(in: .whitespaces))
             }
@@ -267,7 +315,7 @@ public final class FullDiagnosticsController: @unchecked Sendable {
         let wanted = fingerprint(of: missing)
         if stamp == wanted {
             onLog("diagnostic scripts are already on the pod from an earlier run.")
-            return .alreadyPushed
+            return rejected.isEmpty ? .alreadyPushed : .rejected(pushed: missing.map(\.name), rejected: rejected)
         }
 
         // Only a directory we offered is ever spliced into a command.
@@ -275,6 +323,9 @@ public final class FullDiagnosticsController: @unchecked Sendable {
             let message = "couldn't find anywhere writable on the pod for the diagnostic scripts (tried \(DiagCommands.pushDirectories.joined(separator: ", ")))."
             onLog(message)
             return .failed(pushed: [], message: message)
+        }
+        if tmpfs {
+            onLog("the ramdisk had nowhere writable — mounted a RAM-backed tmpfs on \(DiagCommands.tmpfsMountPoint) for the scripts (R62.2; NAND untouched).")
         }
         if remounted {
             onLog("the ramdisk's root was read-only — remounted it read-write (RAM only, NAND untouched) to make room for the scripts.")
@@ -315,7 +366,7 @@ public final class FullDiagnosticsController: @unchecked Sendable {
         // simply pushes again.
         _ = try? await shell.run(DiagCommands.scriptStamp(wanted, directory: directory))
         onLog("copied \(pushed.count) diagnostic script\(pushed.count == 1 ? "" : "s").")
-        return .pushed(pushed)
+        return rejected.isEmpty ? .pushed(pushed) : .rejected(pushed: pushed, rejected: rejected)
     }
 
     /// Byte count from the last `HPDIAG_PUSHED <n>` line, if there is one.

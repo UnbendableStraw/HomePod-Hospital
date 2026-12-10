@@ -1,0 +1,1 @@
+chosen.bootargs=earlycon console=ttySAC0,115200 loglevel=8 pd_ignore_unused clk_ignore_unused rdinit=/init irqaffinity=0 nokaslr arm64.nokpti keep_bootcon kpp=34d4593d,22a51a251a,812dfd000,ffffffe000000000 kpp_keep=812dfd000+3d000 kpp_drop=0

@@ -358,6 +358,9 @@ struct DiagsShellView: View {
                                         title: "Save DIAGS output")
                 } label: { Label("Save…", systemImage: "square.and.arrow.down") }
                     .disabled(model.diagsLog.isEmpty)
+                Button { model.decodeDiagsBootLog() } label: { Label("Decode boot log", systemImage: "text.magnifyingglass") }
+                    .disabled(!model.canDecodeDiagsBootLog)
+                    .help("Looks up the \"tag:line\" pairs a RELEASE iBoot prints and says which subsystems the boot reached. Reads only what is already on screen.")
                 Button { model.copyToClipboard(model.diagsTranscript()) } label: { Label("Copy All", systemImage: "doc.on.doc") }
                     .disabled(model.diagsLog.isEmpty)
                 Button { model.clearDiagsLog() } label: { Label("Clear", systemImage: "trash") }

@@ -259,6 +259,16 @@ public struct SSHRDBooter: RamdiskBooter {
         if config.layout.isDiags {
             onLog("DIAGS boot: patched DIAGS kernelcache (writable AppleDiagnosticDataAccess) from \(config.layout.ramdiskDir.lastPathComponent)/ — no trustcache step.")
         }
+        // This set goes over USB, where the boot ROM exempts the image it
+        // loads from manifest pinning — which is exactly why the DIAGS boot
+        // can drive an 11.2 kernelcache with 18.3 boot loaders on purpose. So
+        // a mixture is worth saying out loud and is NOT a reason to stop.
+        // Written to flash the same mixture would be rejected by the hardware:
+        // see BootSetConsistency.
+        if let note = BootSetConsistency.note(for: BootObjectReader.objects(inFolder: config.layout.ramdiskDir),
+                                              delivery: .usbDFU) {
+            onLog("note: " + note)
+        }
 
         try await UnlockCoordinator.shared.run {
             // Wait for DFU (bounded).
@@ -481,7 +491,9 @@ public final class DiagnosticsController: @unchecked Sendable {
         do {
             let data = try await shell.dumpBinary("PATH=/usr/bin:/usr/sbin:/bin:/sbin dd if=\(panicDevice) bs=1m 2>/dev/null")
             if data.isEmpty {
-                bundle.notes.append("Panic device \(panicDevice) returned no data (may be empty — that's normal on a healthy pod).")
+                // R46.5 / R57.3: a 0-byte dd is a FAILED READ, never "empty, so
+                // healthy" — across 236 bench jobs this region was never read non-empty.
+                bundle.notes.append(PanicLogReport.classify(data).summary + " (\(panicDevice)).")
             } else {
                 bundle.panicLog = data
                 onLog("panic log: \(data.count) bytes.")

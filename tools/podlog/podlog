@@ -1,0 +1,1231 @@
+#!/usr/bin/env python3
+"""podlog — watch and filter the device log of a 1st-gen HomePod.
+
+Wraps `pymobiledevice3 syslog live` (preferring the Python library when it is
+importable, so we don't have to parse the CLI's text output) and also reads back
+a saved `.logarchive` or a saved text capture.
+
+Design rule, because this is a diagnostic tool: filtering must never silently
+lose data.
+  * every line that comes off the device is written, unfiltered, to a raw log
+    file (printed at startup, and again at exit) unless --no-raw is given;
+  * lines hidden by a filter are counted and the counts are reported;
+  * lines that look important (panic, abort, AMFI/codesigning denial, launchd
+    boot task, APFS mount, MSU/softwareupdate, error, fault) are *never* hidden
+    by an exclude rule unless you ask for --strict.
+
+Usage examples
+    podlog                                   # live, default "quiet" profile
+    podlog --profile boot --profile storage  # live, boot + storage profiles
+    podlog -p kernel -m apfs                 # live, ad-hoc filters
+    podlog --archive ~/homepod/multipod/route2/bootN.logarchive --profile boot
+    podlog --text setup-live.txt --since -10m
+    podlog --list-profiles
+    podlog -p softwareupdated --save-profile msu-only
+
+Needs only the Python standard library. No third-party dependency is required;
+pymobiledevice3 is used as a library if it happens to be importable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timedelta
+
+VERSION = "1.0"
+
+# ---------------------------------------------------------------------------
+# Where things live (kept in step with AppPaths in HomePodRestoreCore, so the
+# app and this tool share one set of saved profiles).
+# ---------------------------------------------------------------------------
+
+APP_FOLDER = "HomePod Hospital"
+LEGACY_APP_FOLDER = "HomePod Restore"
+
+
+def _app_dir(base: str) -> str:
+    current = os.path.join(base, APP_FOLDER)
+    legacy = os.path.join(base, LEGACY_APP_FOLDER)
+    if not os.path.isdir(current) and os.path.isdir(legacy):
+        return legacy
+    return current
+
+
+def support_dir() -> str:
+    return _app_dir(os.path.expanduser("~/Library/Application Support"))
+
+
+def profiles_dir() -> str:
+    return os.path.join(support_dir(), "LogProfiles")
+
+
+def raw_log_dir() -> str:
+    return os.path.join(_app_dir(os.path.expanduser("~/Library/Logs")), "podlog")
+
+
+# ---------------------------------------------------------------------------
+# Log records
+# ---------------------------------------------------------------------------
+
+# `pymobiledevice3 syslog live`:
+#   2026-11-25 20:08:39.542385 SoundBoard{CoreBrightness}[68] <DEBUG>: Min scaler: 1.0
+LIVE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+"
+    r"(?P<process>[^\s\[{]*)"
+    r"(?:\{(?P<image>[^}]*)\})?"
+    r"\[(?P<pid>\d+)\]\s+"
+    r"<(?P<level>[^>]*)>:\s?"
+    r"(?P<message>.*)$"
+)
+
+# `log show --style compact` (what a .logarchive reads back as):
+#   2026-11-25 20:07:26.595 Df kernel[0:1a6] (apfs) apfs_module_start:1689: load: …
+#   2026-11-25 20:07:25.490 I  softwareupdated[42:2ab] [com.apple.MobileSoftwareUpdate:Info] 0115e040 : MSU …
+COMPACT_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+"
+    r"(?P<ty>[A-Za-z]{1,3})\s+"
+    r"(?P<process>[^\s\[]*)"
+    r"\[(?P<pid>[0-9a-fx]+):(?P<tid>[0-9a-fx]+)\]"
+    r"(?:\s+\((?P<image>[^)]*)\))?"
+    r"(?:\s+\[(?P<label>[^\]\s]*)\])?"
+    r"\s?(?P<message>.*)$"
+)
+
+# A leading [com.apple.foo:bar] label inside a message body.
+LABEL_IN_MESSAGE_RE = re.compile(r"^\[(?P<subsystem>com\.apple\.[^\]\s:]+)(?::(?P<category>[^\]\s]*))?\]\s*")
+
+# `log show --style compact` type codes.
+TY_LEVEL = {
+    "Db": "debug",
+    "Df": "default",
+    "I": "info",
+    "E": "error",
+    "F": "fault",
+    "A": "activity",
+    "Sd": "signpost",
+    "Ts": "timesync",
+    "UA": "useraction",
+}
+
+LEVEL_ORDER = {
+    "debug": 0,
+    "activity": 1,
+    "signpost": 1,
+    "timesync": 1,
+    "useraction": 1,
+    "info": 2,
+    "default": 3,
+    "notice": 3,
+    "error": 4,
+    "warning": 4,
+    "fault": 5,
+    "unknown": 3,
+}
+
+
+class Record:
+    """One log entry, plus any continuation lines that belong to it."""
+
+    __slots__ = ("ts", "level", "process", "image", "subsystem", "category", "pid", "raw",
+                 "extra", "marks", "_message")
+
+    def __init__(self, ts=None, level="unknown", process="", image="", subsystem="", category="",
+                 pid="", raw="", message=None):
+        self.ts = ts
+        self.level = level
+        self.process = process
+        self.image = image
+        self.subsystem = subsystem
+        self.category = category
+        self.pid = pid
+        self.raw = raw
+        self.extra: list[str] = []
+        self.marks: tuple[str, ...] = ()
+        self._message = message
+
+    @property
+    def message(self) -> str:
+        if self._message is None:
+            return self.raw
+        return self._message
+
+    @property
+    def text(self) -> str:
+        """Everything searched by a --message filter."""
+        return self.message + ("\n" + "\n".join(self.extra) if self.extra else "")
+
+    @property
+    def lines(self) -> int:
+        return 1 + len(self.extra)
+
+
+def parse_timestamp(s: str):
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_line(line: str):
+    """Parse one line of either format. Returns a Record, or None for a
+    continuation line (a multi-line message's 2nd..nth line)."""
+    m = LIVE_RE.match(line)
+    if m:
+        level = (m.group("level") or "").strip().lower()
+        if level in ("", "<private>", "private"):
+            level = "unknown"
+        rec = Record(ts=parse_timestamp(m.group("ts")), level=level,
+                     process=m.group("process") or "", image=m.group("image") or "",
+                     pid=m.group("pid") or "", raw=line, message=m.group("message"))
+        _lift_label(rec)
+        return rec
+    m = COMPACT_RE.match(line)
+    if m:
+        label = m.group("label") or ""
+        subsystem, _, category = label.partition(":")
+        rec = Record(ts=parse_timestamp(m.group("ts")),
+                     level=TY_LEVEL.get(m.group("ty"), "unknown"),
+                     process=m.group("process") or "", image=m.group("image") or "",
+                     subsystem=subsystem, category=category,
+                     pid=m.group("pid") or "", raw=line, message=m.group("message"))
+        if not rec.subsystem:
+            _lift_label(rec)
+        return rec
+    return None
+
+
+def _lift_label(rec: Record) -> None:
+    m = LABEL_IN_MESSAGE_RE.match(rec.message)
+    if m:
+        rec.subsystem = m.group("subsystem") or ""
+        rec.category = m.group("category") or ""
+
+
+def record_from_entry(entry) -> Record:
+    """Build a Record from a pymobiledevice3 SyslogEntry (library path)."""
+    def attr(name, default=""):
+        v = getattr(entry, name, None)
+        return default if v is None else v
+
+    filename = str(attr("filename"))
+    image_name = str(attr("image_name"))
+    process = os.path.basename(filename) or os.path.basename(image_name)
+    image = os.path.basename(image_name)
+    level = str(attr("level", "unknown")).lower() or "unknown"
+    message = str(attr("message"))
+    pid = str(attr("pid"))
+    ts = attr("timestamp", None)
+    if isinstance(ts, (int, float)):
+        ts = datetime.fromtimestamp(ts)
+    elif not isinstance(ts, datetime):
+        ts = None
+    subsystem = category = ""
+    label = getattr(entry, "label", None)
+    if label is not None:
+        subsystem = str(getattr(label, "subsystem", "") or "")
+        category = str(getattr(label, "category", "") or "")
+    stamp = (ts or datetime.now()).strftime("%Y-%m-%d %H:%M:%S.%f")
+    raw = "%s %s{%s}[%s] <%s>: %s" % (stamp, process, image, pid, level.upper(), message)
+    rec = Record(ts=ts, level=level, process=process, image=image, subsystem=subsystem,
+                 category=category, pid=pid, raw=raw, message=message)
+    if not rec.subsystem:
+        _lift_label(rec)
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# Highlighting — what matters on a pod that is mid-restore or mid-boot.
+# Patterns taken from real captures in ~/homepod/multipod/route2.
+# ---------------------------------------------------------------------------
+
+HIGHLIGHTS = [
+    # (mark, colour, regex)
+    ("PANIC", "bright_red", re.compile(
+        r"\bpanic\b|panic_|\bpanicked\b|DumpPanic|Mach reboot|watchdog.*(expire|timeout|bite)|"
+        r"\bwatchdogd\b|ReportCrash|ReportMemoryException|\bcrashed\b|crash report|"
+        r"saved a crash|core ?dump", re.I)),
+    ("ABORT", "red", re.compile(
+        r"\babort(ed|ing)?\b|assertion fail|\bassert\b|fatal error|Fatal\b|"
+        r"terminated with signal|exited abnormally|killed by|exc_bad|"
+        r"jetsam.*(kill|terminat)|\bhung\b|deadlock", re.I)),
+    ("SIGN", "magenta", re.compile(
+        r"\bAMFI\b|amfid|trust cache|code ?sign|cs_invalid|CS_INVALID|invalid signature|"
+        r"Library Validation|\bSandbox\b.*deny|\bdeny\(1\)|entitlement", re.I)),
+    ("BOOT", "cyan", re.compile(
+        r"boot-task|launchd job|launchd.*(job|boot)|existing launchd jobs|"
+        r"com\.apple\.runningboard:job|system boot:|=== system boot|BootTask|"
+        r"iBoot version|boot args|first boot|setup assistant", re.I)),
+    ("APFS", "yellow", re.compile(
+        r"\bapfs\w*|APFS Container|nx_mount|mount(ed)? (volume|point)|mount_apfs|"
+        r"fsck|\bdisk0s\d|/dev/disk0|unmount|snapshot", re.I)),
+    ("MSU", "green", re.compile(
+        r"\bMSU\b|MobileSoftwareUpdate|softwareupdate|UpdateBrain|NRDUpdate|"
+        r"CleanupPreparePath|personalization|OTA update|asr\b|restore_|\bRestored\b", re.I)),
+]
+
+
+def mark(rec: Record) -> None:
+    text = rec.text
+    marks = []
+    for name, _colour, rx in HIGHLIGHTS:
+        if rx.search(text):
+            marks.append(name)
+    if rec.level in ("error", "fault"):
+        marks.append(rec.level.upper())
+    rec.marks = tuple(marks)
+
+
+MARK_COLOUR = {name: colour for name, colour, _ in HIGHLIGHTS}
+MARK_COLOUR["ERROR"] = "red"
+MARK_COLOUR["FAULT"] = "bright_red"
+
+
+# ---------------------------------------------------------------------------
+# Filters and profiles
+# ---------------------------------------------------------------------------
+
+FIELDS = ("process", "image", "subsystem", "category", "message", "any")
+
+
+class Rule:
+    __slots__ = ("field", "pattern", "rx")
+
+    def __init__(self, field: str, pattern: str, regex: bool):
+        if field not in FIELDS:
+            raise ValueError("unknown filter field %r (use %s)" % (field, ", ".join(FIELDS)))
+        self.field = field
+        self.pattern = pattern
+        self.rx = re.compile(pattern if regex else re.escape(pattern), re.I)
+
+    def matches(self, rec: Record) -> bool:
+        if self.field == "process":
+            return bool(self.rx.search(rec.process))
+        if self.field == "image":
+            # A subsystem filter also looks at the emitting library: on this
+            # device the library name ({CoreBrightness}, (apfs)) is usually
+            # what you actually want to match on.
+            return bool(self.rx.search(rec.image))
+        if self.field == "subsystem":
+            return bool(self.rx.search(rec.subsystem) or self.rx.search(rec.image))
+        if self.field == "category":
+            return bool(self.rx.search(rec.category))
+        if self.field == "message":
+            return bool(self.rx.search(rec.text))
+        return bool(self.rx.search(rec.raw) or self.rx.search(rec.text))
+
+    def as_dict(self) -> dict:
+        return {"field": self.field, "pattern": self.pattern, "regex": True}
+
+
+class Filter:
+    """Include rules are OR-ed: a record is kept when any include matches (or
+    when there are no includes at all). Exclude rules then drop it — except
+    that a highlighted record survives unless `strict` is set, so a filter can
+    never be the reason a panic or a codesigning denial went unseen."""
+
+    def __init__(self, includes=None, excludes=None, min_level=None, only_marked=False, strict=False):
+        self.includes: list[Rule] = list(includes or [])
+        self.excludes: list[Rule] = list(excludes or [])
+        self.min_level = min_level
+        self.only_marked = only_marked
+        self.strict = strict
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.includes and not self.excludes and not self.min_level and not self.only_marked
+
+    def decide(self, rec: Record):
+        """Returns (keep, reason_if_hidden)."""
+        if self.only_marked and not rec.marks:
+            return False, "not-marked"
+        if self.min_level is not None:
+            if LEVEL_ORDER.get(rec.level, 3) < self.min_level:
+                if not (rec.marks and not self.strict):
+                    return False, "level"
+        if self.includes and not any(r.matches(rec) for r in self.includes):
+            if rec.marks and not self.strict and not self.only_marked:
+                return True, None
+            return False, "no-include"
+        for r in self.excludes:
+            if r.matches(rec):
+                if rec.marks and not self.strict:
+                    return True, None
+                return False, "exclude:%s=%s" % (r.field, r.pattern)
+        return True, None
+
+    def as_dict(self) -> dict:
+        return {
+            "include": [r.as_dict() for r in self.includes],
+            "exclude": [r.as_dict() for r in self.excludes],
+            "min_level": self.min_level,
+            "only_marked": self.only_marked,
+        }
+
+
+def _rules(field_patterns, regex=True) -> list[Rule]:
+    return [Rule(f, p, regex) for f, p in field_patterns]
+
+
+# Built-in profiles. The noise lists are not guesses: they are the loudest
+# processes/libraries measured across the captures in
+# ~/homepod/multipod/route2 (boot12/13/14/15.logarchive and setup-live.txt).
+#
+#   setup-live.txt, 393,699 lines from a booted pod:
+#     SoundBoard{MiniDisplay}      123,797   (31%)
+#     SoundBoard{CoreBrightness}    75,720   (19%)
+#     SoundBoard{CoreMotion}        18,053
+#     soundautoconfigservice.internal{CoreMotion}  16,935
+#     cloudd, securityd, AirPodcasts, accountsd, bluetoothd … next loudest
+#   boot12 + boot15 logarchives, ~3M lines:
+#     identityservicesd, geod, homed, apsd, mDNSResponder, medialibraryd,
+#     bluetoothd, cloudd, mobileassetd, locationd, securityd, nsurlsessiond,
+#     assistantd, TrustedPeersHelper, itunescloudd, rapportd, sharingd
+#   kernel libraries: IO80211Family, apfs, corecapture, AppleBCMWLANCore,
+#     AppleARMPlatform, AppleSEPManager, Sandbox, RTBuddy (ANS/NAND), …
+
+DISPLAY_NOISE = [
+    ("image", r"^MiniDisplay$"),
+    ("image", r"^CoreBrightness$"),
+    ("image", r"^CoreMotion$"),
+    ("message", r"^PMRD: "),
+    ("message", r"setElementAtIndex:red:green:blue:"),
+]
+
+CLOUD_NOISE = [
+    ("process", r"^identityservicesd$"),
+    ("process", r"^geod$"),
+    ("process", r"^homed$"),
+    ("process", r"^apsd$"),
+    ("process", r"^medialibraryd$"),
+    ("process", r"^cloudd$"),
+    ("process", r"^itunescloudd$"),
+    ("process", r"^TrustedPeersHelper$"),
+    ("process", r"^rapportd$"),
+    ("process", r"^sharingd$"),
+    ("process", r"^assistantd$"),
+    ("process", r"^accountsd$"),
+    ("process", r"^AirPodcasts$"),
+    ("process", r"^dasd$"),
+    ("process", r"^aggregated$"),
+    ("process", r"^symptomsd$"),
+    ("process", r"^rtcreportingd$"),
+    ("image", r"^CloudKit"),
+]
+
+BOOT_PROCESSES = [
+    ("process", r"^kernel$"),
+    ("process", r"^launchd$"),
+    ("process", r"^runningboardd$"),
+    ("process", r"^UserEventAgent$"),
+    ("process", r"^configd$"),
+    ("process", r"^powerd$"),
+    ("process", r"^watchdogd$"),
+    ("process", r"^fseventsd$"),
+    ("process", r"^keybagd$"),
+    ("process", r"^containermanagerd$"),
+    ("process", r"^mobileactivationd$"),
+    ("process", r"^DumpPanic$"),
+    ("process", r"^ReportCrash$"),
+    ("process", r"^OTACrashCopier$"),
+    ("process", r"^diagnosticextensionsd$"),
+    ("process", r"^mobile_diagnostics_relay$"),
+    ("process", r"^SoundBoard$"),
+]
+
+RESTORE_PROCESSES = [
+    ("process", r"^softwareupdated$"),
+    ("process", r"MobileSoftwareUpdate"),
+    ("process", r"UpdateBrainService"),
+    ("process", r"^NRDUpdated$"),
+    ("process", r"NRD\."),
+    ("process", r"^mobileassetd$"),
+    ("process", r"StreamingUnzipService"),
+    ("process", r"^mobileactivationd$"),
+    ("process", r"^restored"),
+    ("process", r"^kernel$"),
+    ("subsystem", r"MobileSoftwareUpdate"),
+    ("message", r"\bMSU\b|UpdateBrain|personaliz|\basr\b|APFS Container"),
+]
+
+STORAGE_PATTERNS = [
+    ("image", r"^apfs$"),
+    ("image", r"^RTBuddy$"),
+    ("image", r"^ASPSupportNodes$"),
+    ("image", r"^IOFlash|^AppleANS|^ANS"),
+    ("message", r"\bapfs|/dev/disk0|\bdisk0s\d|\bANS\b|\bnand\b|fsck|nx_mount|mount_apfs"),
+]
+
+WIRELESS_PATTERNS = [
+    ("process", r"^wifid$"),
+    ("process", r"^mDNSResponder$"),
+    ("process", r"^configd$"),
+    ("process", r"^bluetoothd$"),
+    ("process", r"^airportd$"),
+    ("process", r"^sharingd$"),
+    ("image", r"^IO80211Family$"),
+    ("image", r"^AppleBCMWLANCore$"),
+    ("image", r"^corecapture$"),
+    ("image", r"^WiFi"),
+    ("message", r"\bAirPlay\b|\bRAOP\b|\bAWDL\b|awdl0|\bWoW\b"),
+]
+
+AUDIO_PATTERNS = [
+    ("process", r"^mediaserverd$"),
+    ("process", r"^AirMusic$"),
+    ("process", r"^soundautoconfigservice"),
+    ("image", r"^AudioToolbox$"),
+    ("image", r"^PuffinPlugin$"),
+    ("image", r"^AppleARMIISAudio$"),
+    ("image", r"^AppleEmbeddedAudioLibs$"),
+    ("image", r"^MediaPlaybackCore$"),
+]
+
+
+def builtin_profiles() -> dict:
+    return {
+        "quiet": {
+            "description": "Everything except the display/brightness/accelerometer firehose "
+                           "(55% of a live stream on a booted pod).",
+            "exclude": DISPLAY_NOISE,
+        },
+        "focus": {
+            "description": "quiet, plus the iCloud / IDS / HomeKit / Siri chatter off. "
+                           "What is left is mostly system, boot and hardware.",
+            "exclude": DISPLAY_NOISE + CLOUD_NOISE,
+        },
+        "boot": {
+            "description": "Boot diagnosis: kernel, launchd/runningboard, powerd, watchdog, "
+                           "activation, crash collectors.",
+            "include": BOOT_PROCESSES,
+            "exclude": DISPLAY_NOISE,
+        },
+        "restore": {
+            "description": "Restore / software update: softwareupdated, MSU + UpdateBrain services, "
+                           "asset download, activation, APFS container work.",
+            "include": RESTORE_PROCESSES,
+        },
+        "storage": {
+            "description": "NAND and filesystem: apfs, ANS/RTBuddy, disk0, fsck, mounts.",
+            "include": STORAGE_PATTERNS,
+        },
+        "wireless": {
+            "description": "Wi-Fi, Bluetooth, mDNS and AirPlay.",
+            "include": WIRELESS_PATTERNS,
+        },
+        "audio": {
+            "description": "Audio path: mediaserverd, AudioToolbox, Puffin amp plugin, IIS audio.",
+            "include": AUDIO_PATTERNS,
+        },
+        "trouble": {
+            "description": "Only the lines that matter: panics, aborts, AMFI/codesigning denials, "
+                           "launchd boot tasks, APFS mounts, MSU, errors and faults.",
+            "only_marked": True,
+        },
+    }
+
+
+def load_saved_profiles() -> dict:
+    out = {}
+    d = profiles_dir()
+    if not os.path.isdir(d):
+        return out
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(d, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            warn("ignoring profile %s: %s" % (path, exc))
+            continue
+        out[data.get("name") or os.path.splitext(name)[0]] = data
+    return out
+
+
+def normalise_profile(data: dict) -> dict:
+    """Accept both the compact built-in form [(field, pattern), …] and the JSON
+    form [{"field": …, "pattern": …, "regex": …}, …]."""
+    def rules(key):
+        result = []
+        for item in data.get(key) or []:
+            if isinstance(item, dict):
+                result.append(Rule(item.get("field", "any"), item.get("pattern", ""),
+                                   bool(item.get("regex", True))))
+            else:
+                result.append(Rule(item[0], item[1], True))
+        return result
+    return {
+        "description": data.get("description", ""),
+        "include": rules("include"),
+        "exclude": rules("exclude"),
+        "min_level": data.get("min_level"),
+        "only_marked": bool(data.get("only_marked")),
+    }
+
+
+def all_profiles() -> dict:
+    merged = dict(builtin_profiles())
+    merged.update(load_saved_profiles())   # a saved profile may shadow a built-in
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+ANSI = {
+    "reset": "\033[0m", "dim": "\033[2m", "bold": "\033[1m",
+    "red": "\033[31m", "bright_red": "\033[91m", "green": "\033[32m",
+    "yellow": "\033[33m", "blue": "\033[34m", "magenta": "\033[35m",
+    "cyan": "\033[36m", "grey": "\033[90m", "white": "\033[97m",
+}
+
+LEVEL_COLOUR = {
+    "fault": "bright_red", "error": "red", "default": "white",
+    "notice": "white", "info": "cyan", "debug": "grey", "unknown": "grey",
+}
+
+
+class Painter:
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def __call__(self, text: str, *styles: str) -> str:
+        if not self.enabled or not styles:
+            return text
+        prefix = "".join(ANSI.get(s, "") for s in styles)
+        return prefix + text + ANSI["reset"] if prefix else text
+
+
+def warn(msg: str) -> None:
+    sys.stderr.write("podlog: %s\n" % msg)
+    sys.stderr.flush()
+
+
+class Printer:
+    def __init__(self, paint: Painter, show_source=False, plain=False):
+        self.paint = paint
+        self.show_source = show_source
+        self.plain = plain
+
+    def emit(self, rec: Record) -> None:
+        if self.plain:
+            out = [rec.raw] + rec.extra
+            sys.stdout.write("\n".join(out) + "\n")
+            return
+        p = self.paint
+        stamp = rec.ts.strftime("%H:%M:%S.%f")[:-3] if rec.ts else "--:--:--.---"
+        who = rec.process or "?"
+        if rec.image and rec.image != rec.process:
+            who += p("{%s}" % rec.image, "dim")
+        lvl = (rec.level or "")[:1].upper()
+        tag = ""
+        if rec.marks:
+            colour = MARK_COLOUR.get(rec.marks[0], "yellow")
+            tag = p(" [%s]" % "/".join(rec.marks), colour, "bold")
+        body = rec.message
+        if rec.marks:
+            body = p(body, MARK_COLOUR.get(rec.marks[0], "yellow"))
+        elif rec.level in ("error", "fault"):
+            body = p(body, LEVEL_COLOUR.get(rec.level, "white"))
+        line = "%s %s %s%s %s" % (
+            p(stamp, "grey"),
+            p(lvl, LEVEL_COLOUR.get(rec.level, "white")),
+            p(who, "bold"),
+            tag,
+            body,
+        )
+        sys.stdout.write(line + "\n")
+        for extra in rec.extra:
+            sys.stdout.write(p("    " + extra, "dim") + "\n")
+
+    def note(self, msg: str, *styles: str) -> None:
+        sys.stdout.write(self.paint(msg, *(styles or ("dim",))) + "\n")
+        sys.stdout.flush()
+
+
+class Stats:
+    def __init__(self):
+        self.shown = 0
+        self.hidden = 0
+        self.total = 0
+        self.marked = 0
+        self.hidden_by: Counter = Counter()
+        self.hidden_processes: Counter = Counter()
+        self.started = time.time()
+
+    def summary(self, raw_path=None) -> str:
+        parts = ["%d shown" % self.shown, "%d hidden" % self.hidden, "%d highlighted" % self.marked]
+        line = "— " + ", ".join(parts)
+        if self.hidden:
+            top = ", ".join("%s×%d" % (k, v) for k, v in self.hidden_processes.most_common(5))
+            line += "\n— hidden by filter, by process: %s" % top
+            line += "\n— hidden by rule: %s" % ", ".join(
+                "%s×%d" % (k, v) for k, v in self.hidden_by.most_common(4))
+        if raw_path:
+            line += "\n— unfiltered stream: %s" % raw_path
+        return line
+
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+def pymobiledevice3_importable() -> bool:
+    try:
+        return importlib.util.find_spec("pymobiledevice3") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def pymobiledevice3_cli() -> str | None:
+    found = shutil.which("pymobiledevice3")
+    if found:
+        return found
+    for cand in (
+        "/opt/homebrew/bin/pymobiledevice3",
+        "/usr/local/bin/pymobiledevice3",
+        os.path.expanduser("~/.local/bin/pymobiledevice3"),
+        os.path.expanduser("~/Library/Python/3.9/bin/pymobiledevice3"),
+        os.path.expanduser("~/venv/bin/pymobiledevice3"),
+    ):
+        if os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+class DeviceTrouble(Exception):
+    """A device problem explained in plain words, with what to run next."""
+
+
+def explain_device_error(exc: Exception) -> str:
+    name = type(exc).__name__
+    text = str(exc)
+    blob = (name + " " + text).lower()
+    if "nodeviceconnected" in blob or "no device" in blob or "device not found" in blob:
+        return ("No HomePod is attached over USB.\n"
+                "  • Check the cable, and that the pod is powered and fully booted.\n"
+                "  • See what this Mac can see:  pymobiledevice3 usbmux list")
+    if "pair" in blob or "invaliddevice" in blob or "lockdown" in blob or "password" in blob:
+        return ("The HomePod is attached but this Mac is not paired with it.\n"
+                "  • Pair it:  pymobiledevice3 lockdown pair\n"
+                "  • A 1st-gen HomePod pairs without a prompt once it is fully booted; if pairing\n"
+                "    fails, let it finish booting (or finish setup) and try again.")
+    if "usbmux" in blob or "connectionfailed" in blob or "muxexception" in blob:
+        return ("Could not talk to usbmuxd (the USB multiplexer Apple installs with iTunes/Finder).\n"
+                "  • Replug the pod, then:  pymobiledevice3 usbmux list\n"
+                "  • If that lists nothing, the pod is not in a mode that speaks lockdown\n"
+                "    (DFU and the SSH ramdisk do not; a booted audioOS does).")
+    if "invalidservice" in blob or "os_trace" in blob or "ostrace" in blob:
+        return ("The pod is paired but would not start the log service (com.apple.os_trace_relay).\n"
+                "  • This is usual very early in boot or during a restore. podlog will keep retrying.")
+    return "%s: %s" % (name, text) if text else name
+
+
+def live_records_library(udid=None):
+    """Yield Records using pymobiledevice3 as a library (preferred: no text
+    parsing, and the fields arrive already separated)."""
+    from pymobiledevice3.lockdown import create_using_usbmux               # noqa: E402
+    from pymobiledevice3.services.os_trace_service import OsTraceService   # noqa: E402
+
+    try:
+        lockdown = create_using_usbmux(serial=udid) if udid else create_using_usbmux()
+    except Exception as exc:                      # noqa: BLE001 - classified for the user
+        raise DeviceTrouble(explain_device_error(exc)) from exc
+    try:
+        for entry in OsTraceService(lockdown=lockdown).syslog():
+            if entry is None:
+                continue
+            yield record_from_entry(entry)
+    except Exception as exc:                      # noqa: BLE001
+        raise DeviceTrouble(explain_device_error(exc)) from exc
+    finally:
+        try:
+            lockdown.close()
+        except Exception:                         # noqa: BLE001
+            pass
+
+
+def line_source_subprocess(argv, label):
+    """Yield raw lines from a child process, raising DeviceTrouble on failure."""
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                bufsize=1, universal_newlines=True,
+                                errors="replace")
+    except OSError as exc:
+        raise DeviceTrouble("could not run %s: %s" % (label, exc)) from exc
+    exhausted = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            yield line.rstrip("\r\n")
+        exhausted = True
+    finally:
+        err = ""
+        try:
+            if proc.stderr is not None:
+                err = proc.stderr.read() or ""
+        except Exception:                         # noqa: BLE001
+            pass
+        code = proc.poll()
+        if code is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            code = proc.poll()
+        # Only report a failure when the stream really ended; raising while the
+        # generator is being closed (Ctrl-C) would mask the real reason.
+        if exhausted and code not in (0, None, -signal.SIGINT, -signal.SIGTERM) and err.strip():
+            raise DeviceTrouble(explain_device_error(RuntimeError(err.strip().splitlines()[-1])))
+
+
+def live_records_cli(cli: str, udid=None, extra_args=None):
+    argv = [cli]
+    if udid:
+        argv += ["--udid", udid]
+    argv += ["syslog", "live"] + list(extra_args or [])
+    yield from records_from_lines(line_source_subprocess(argv, "pymobiledevice3 syslog live"))
+
+
+def archive_records(path: str, extra_args=None):
+    if not os.path.exists(path):
+        raise DeviceTrouble("no such logarchive: %s" % path)
+    log = shutil.which("log") or "/usr/bin/log"
+    argv = [log, "show", "--archive", path, "--style", "compact", "--info", "--debug"]
+    argv += list(extra_args or [])
+    yield from records_from_lines(line_source_subprocess(argv, "log show"))
+
+
+def text_records(path: str, follow=False):
+    if not os.path.exists(path):
+        raise DeviceTrouble("no such file: %s" % path)
+
+    def lines():
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            while True:
+                line = fh.readline()
+                if line:
+                    yield line.rstrip("\r\n")
+                    continue
+                if not follow:
+                    return
+                time.sleep(0.25)
+
+    yield from records_from_lines(lines())
+
+
+def records_from_lines(lines):
+    """Turn a line stream into Records, keeping continuation lines with the
+    record they belong to (a multi-line message is never split off and lost)."""
+    pending = None
+    for line in lines:
+        if line.startswith("Timestamp  "):          # `log show` header
+            continue
+        rec = parse_line(line)
+        if rec is None:
+            if pending is not None:
+                pending.extra.append(line)
+                continue
+            # A line we cannot parse and that belongs to nothing: pass it
+            # through as its own record rather than dropping it.
+            rec = Record(raw=line, message=line)
+            yield rec
+            continue
+        if pending is not None:
+            yield pending
+        pending = rec
+    if pending is not None:
+        yield pending
+
+
+# ---------------------------------------------------------------------------
+# Time windows
+# ---------------------------------------------------------------------------
+
+def parse_when(value: str, now=None):
+    """'2026-11-25 20:07:00', '20:07:00', '-10m', '-2h30m', 'now'."""
+    now = now or datetime.now()
+    v = value.strip()
+    if not v:
+        return None
+    if v in ("now",):
+        return now
+    m = re.fullmatch(r"-?(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", v)
+    if m and any(m.groups()):
+        d, h, mi, s = (int(g or 0) for g in m.groups())
+        return now - timedelta(days=d, hours=h, minutes=mi, seconds=s)
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(v, fmt)
+        except ValueError:
+            pass
+    for fmt in ("%H:%M:%S.%f", "%H:%M:%S", "%H:%M"):
+        try:
+            t = datetime.strptime(v, fmt)
+            return now.replace(hour=t.hour, minute=t.minute, second=t.second,
+                               microsecond=t.microsecond)
+        except ValueError:
+            pass
+    raise DeviceTrouble("could not read a time out of %r (try '2026-11-25 20:07:00', "
+                        "'20:07:00' or '-10m')" % value)
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="podlog",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Watch and filter a HomePod's device log (live over USB, or a saved capture).",
+        epilog="Filter patterns are regular expressions, case-insensitive, matched anywhere in the\n"
+               "field. Include rules are OR-ed; exclude rules then drop what is left. A highlighted\n"
+               "line (panic, abort, AMFI, boot task, APFS, MSU, error, fault) is never dropped by an\n"
+               "exclude rule unless you pass --strict, so a filter cannot hide the line that explains\n"
+               "a failure. Everything the device sends is also written unfiltered to the raw log.\n",
+    )
+    src = p.add_argument_group("where the log comes from")
+    src.add_argument("--archive", metavar="PATH", help="read a saved .logarchive (via `log show`)")
+    src.add_argument("--text", metavar="PATH", help="read a saved text capture of `syslog live`")
+    src.add_argument("--udid", metavar="UDID", help="pick one pod when several are attached")
+    src.add_argument("--cli", action="store_true",
+                     help="always shell out to the pymobiledevice3 CLI, never use the library")
+    src.add_argument("-f", "--follow", action="store_true",
+                     help="keep waiting for more (default for live; for --text it tails the file)")
+    src.add_argument("--no-reconnect", action="store_true",
+                     help="stop when the pod drops off USB instead of waiting for it to come back")
+
+    flt = p.add_argument_group("filters (repeatable)")
+    flt.add_argument("-p", "--process", action="append", default=[], metavar="PAT")
+    flt.add_argument("-P", "--not-process", action="append", default=[], metavar="PAT")
+    flt.add_argument("-s", "--subsystem", action="append", default=[], metavar="PAT",
+                     help="subsystem or emitting library ({CoreBrightness}, (apfs))")
+    flt.add_argument("-S", "--not-subsystem", action="append", default=[], metavar="PAT")
+    flt.add_argument("-c", "--category", action="append", default=[], metavar="PAT")
+    flt.add_argument("-C", "--not-category", action="append", default=[], metavar="PAT")
+    flt.add_argument("-m", "--message", action="append", default=[], metavar="PAT")
+    flt.add_argument("-M", "--not-message", action="append", default=[], metavar="PAT")
+    flt.add_argument("--fixed", action="store_true", help="treat patterns as plain text, not regexes")
+    flt.add_argument("-l", "--level", metavar="LEVEL",
+                     help="hide anything below this level (debug, info, default, error, fault)")
+    flt.add_argument("--only-marked", action="store_true",
+                     help="show only highlighted lines (same as --profile trouble)")
+    flt.add_argument("--strict", action="store_true",
+                     help="let exclude rules drop highlighted lines too")
+    flt.add_argument("--since", metavar="WHEN", help="'2026-11-25 20:07:00', '20:07:00' or '-10m'")
+    flt.add_argument("--until", metavar="WHEN")
+
+    prof = p.add_argument_group("profiles")
+    prof.add_argument("--profile", action="append", default=[], metavar="NAME",
+                      help="apply a built-in or saved filter set (repeatable)")
+    prof.add_argument("--list-profiles", action="store_true")
+    prof.add_argument("--show-profile", metavar="NAME", help="print a profile as JSON")
+    prof.add_argument("--save-profile", metavar="NAME",
+                      help="save the filters on this command line as a named profile")
+    prof.add_argument("--no-default-profile", action="store_true",
+                      help="do not apply 'quiet' when no filter is given")
+
+    out = p.add_argument_group("output")
+    out.add_argument("--raw-file", metavar="PATH", help="where to tee the unfiltered stream")
+    out.add_argument("--no-raw", action="store_true", help="do not keep an unfiltered copy")
+    out.add_argument("--plain", action="store_true", help="print lines exactly as they arrived")
+    out.add_argument("--no-color", action="store_true")
+    out.add_argument("--stats-every", type=float, default=30.0, metavar="SECS",
+                     help="how often to report what is being hidden (0 = never)")
+    out.add_argument("--count", action="store_true", help="count only, print no lines")
+    out.add_argument("--version", action="version", version="podlog " + VERSION)
+    return p
+
+
+def filter_from_args(args) -> tuple[Filter, list[str]]:
+    regex = not args.fixed
+    includes: list[Rule] = []
+    excludes: list[Rule] = []
+    for field, values in (("process", args.process), ("subsystem", args.subsystem),
+                          ("category", args.category), ("message", args.message)):
+        includes += [Rule(field, v, regex) for v in values]
+    for field, values in (("process", args.not_process), ("subsystem", args.not_subsystem),
+                          ("category", args.not_category), ("message", args.not_message)):
+        excludes += [Rule(field, v, regex) for v in values]
+
+    min_level = None
+    if args.level:
+        key = args.level.strip().lower()
+        if key not in LEVEL_ORDER:
+            raise DeviceTrouble("unknown level %r (use %s)" %
+                                (args.level, ", ".join(sorted(set(LEVEL_ORDER)))))
+        min_level = LEVEL_ORDER[key]
+
+    applied: list[str] = []
+    profiles = all_profiles()
+    names = list(args.profile)
+    ad_hoc = bool(includes or excludes or min_level or args.only_marked)
+    if not names and not ad_hoc and not args.no_default_profile and not args.archive and not args.text:
+        names = ["quiet"]           # a bare `podlog` should be watchable
+    only_marked = args.only_marked
+    for name in names:
+        data = profiles.get(name)
+        if data is None:
+            raise DeviceTrouble("no profile called %r. See: podlog --list-profiles" % name)
+        norm = normalise_profile(data)
+        includes += norm["include"]
+        excludes += norm["exclude"]
+        only_marked = only_marked or norm["only_marked"]
+        if norm["min_level"] is not None and min_level is None:
+            min_level = norm["min_level"]
+        applied.append(name)
+
+    return Filter(includes, excludes, min_level, only_marked, args.strict), applied
+
+
+def do_list_profiles(paint: Painter) -> int:
+    builtin = builtin_profiles()
+    saved = load_saved_profiles()
+    print(paint("Built-in profiles", "bold"))
+    for name, data in builtin.items():
+        marker = " (shadowed by a saved profile)" if name in saved else ""
+        print("  %-9s %s%s" % (paint(name, "cyan"), normalise_profile(data)["description"], marker))
+    print()
+    print(paint("Saved profiles  (%s)" % profiles_dir(), "bold"))
+    if not saved:
+        print("  none yet — make one with:  podlog -p kernel -m apfs --save-profile mine")
+    for name, data in saved.items():
+        print("  %-9s %s" % (paint(name, "cyan"), normalise_profile(data).get("description") or ""))
+    return 0
+
+
+def do_save_profile(name: str, flt: Filter, description: str) -> int:
+    d = profiles_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as exc:
+        raise DeviceTrouble("could not make %s: %s" % (d, exc)) from exc
+    data = {"name": name, "description": description}
+    data.update(flt.as_dict())
+    path = os.path.join(d, re.sub(r"[^A-Za-z0-9._-]", "_", name) + ".json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    print("saved profile %r to %s" % (name, path))
+    print("use it with:  podlog --profile %s" % name)
+    return 0
+
+
+def open_raw_file(args, kind: str):
+    if args.no_raw:
+        return None, None
+    path = args.raw_file
+    if not path:
+        d = raw_log_dir()
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError as exc:
+            warn("no raw log (%s)" % exc)
+            return None, None
+        path = os.path.join(d, "%s-%s.log" % (datetime.now().strftime("%Y%m%d-%H%M%S"), kind))
+    try:
+        return open(path, "a", encoding="utf-8", errors="replace"), path
+    except OSError as exc:
+        warn("no raw log (%s)" % exc)
+        return None, None
+
+
+def run(args) -> int:
+    paint = Painter(not args.no_color and sys.stdout.isatty())
+    printer = Printer(paint, plain=args.plain)
+
+    if args.list_profiles:
+        return do_list_profiles(paint)
+    if args.show_profile:
+        data = all_profiles().get(args.show_profile)
+        if data is None:
+            raise DeviceTrouble("no profile called %r" % args.show_profile)
+        norm = normalise_profile(data)
+        print(json.dumps({"name": args.show_profile,
+                          "description": norm["description"],
+                          "include": [r.as_dict() for r in norm["include"]],
+                          "exclude": [r.as_dict() for r in norm["exclude"]],
+                          "min_level": norm["min_level"],
+                          "only_marked": norm["only_marked"]}, indent=2))
+        return 0
+
+    flt, applied = filter_from_args(args)
+    if args.save_profile:
+        return do_save_profile(args.save_profile, flt,
+                               "saved from the command line on " + datetime.now().strftime("%Y-%m-%d"))
+
+    since = parse_when(args.since) if args.since else None
+    until = parse_when(args.until) if args.until else None
+
+    kind = "live"
+    if args.archive:
+        kind = "archive"
+    elif args.text:
+        kind = "text"
+    raw_fh, raw_path = open_raw_file(args, kind)
+    stats = Stats()
+
+    # How we will read the live stream.
+    use_library = (not args.cli) and pymobiledevice3_importable()
+    cli_path = pymobiledevice3_cli()
+    if kind == "live" and not use_library and not cli_path:
+        raise DeviceTrouble(
+            "pymobiledevice3 is not installed, or not on this PATH.\n"
+            "  • Install it:  python3 -m pip install --user pymobiledevice3\n"
+            "    (or  brew install pymobiledevice3)\n"
+            "  • Then check:  pymobiledevice3 usbmux list\n"
+            "Meanwhile you can still read a saved capture:  podlog --archive bootN.logarchive")
+
+    def header():
+        bits = []
+        if kind == "live":
+            bits.append("live via " + ("the pymobiledevice3 library" if use_library
+                                       else "pymobiledevice3 CLI (%s)" % cli_path))
+        elif kind == "archive":
+            bits.append("archive " + args.archive)
+        else:
+            bits.append("file " + args.text)
+        if applied:
+            bits.append("profile: " + "+".join(applied))
+        if flt.includes or flt.excludes:
+            bits.append("%d include / %d exclude rules" % (len(flt.includes), len(flt.excludes)))
+        if flt.only_marked:
+            bits.append("highlighted lines only")
+        if since or until:
+            bits.append("window %s → %s" % (since or "start", until or "end"))
+        printer.note("podlog %s — %s" % (VERSION, "; ".join(bits)))
+        if raw_path:
+            printer.note("unfiltered copy: %s" % raw_path)
+        if (flt.excludes or flt.includes) and not args.strict and not flt.only_marked:
+            printer.note("highlighted lines are kept even when a filter would hide them (--strict to change)")
+
+    header()
+
+    def record_stream():
+        """One pass over the chosen source."""
+        if kind == "archive":
+            return archive_records(args.archive)
+        if kind == "text":
+            return text_records(args.text, follow=args.follow)
+        if use_library:
+            return live_records_library(args.udid)
+        return live_records_cli(cli_path, args.udid)
+
+    last_stats = time.time()
+    stop = {"now": False}
+
+    def on_signal(_sig, _frm):
+        stop["now"] = True
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+    except (ValueError, OSError):
+        pass
+
+    backoff = 1.0
+    while not stop["now"]:
+        try:
+            for rec in record_stream():
+                backoff = 1.0
+                if raw_fh is not None:
+                    raw_fh.write(rec.raw + "\n")
+                    for extra in rec.extra:
+                        raw_fh.write(extra + "\n")
+                stats.total += rec.lines
+                if rec.ts is not None:
+                    if since and rec.ts < since:
+                        stats.hidden += rec.lines
+                        stats.hidden_by["before --since"] += rec.lines
+                        continue
+                    if until and rec.ts > until:
+                        if kind != "live":
+                            printer.note("reached --until (%s); the rest of the capture was not read"
+                                         % until.strftime("%Y-%m-%d %H:%M:%S"))
+                            break
+                        stats.hidden += rec.lines
+                        stats.hidden_by["after --until"] += rec.lines
+                        continue
+                mark(rec)
+                if rec.marks:
+                    stats.marked += rec.lines
+                keep, why = flt.decide(rec)
+                if keep:
+                    stats.shown += rec.lines
+                    if not args.count:
+                        printer.emit(rec)
+                else:
+                    stats.hidden += rec.lines
+                    stats.hidden_by[why or "filtered"] += rec.lines
+                    stats.hidden_processes[rec.process or "?"] += rec.lines
+                if args.stats_every and time.time() - last_stats >= args.stats_every:
+                    last_stats = time.time()
+                    if stats.hidden:
+                        printer.note("… %d of %d lines hidden so far (%s) — full stream in %s" % (
+                            stats.hidden, stats.total,
+                            ", ".join("%s×%d" % (k, v) for k, v in stats.hidden_processes.most_common(3)),
+                            raw_path or "nowhere (--no-raw)"))
+                if raw_fh is not None and stats.total % 500 == 0:
+                    raw_fh.flush()
+            # The source ended.
+            if kind != "live" or args.no_reconnect or stop["now"]:
+                break
+            printer.note("pod went away — waiting for it to come back (Ctrl-C to stop)", "yellow")
+        except DeviceTrouble as exc:
+            if kind != "live" or args.no_reconnect:
+                raise
+            printer.note(str(exc), "yellow")
+            printer.note("retrying in %gs (Ctrl-C to stop)" % backoff, "dim")
+        except KeyboardInterrupt:
+            break
+        if stop["now"]:
+            break
+        try:
+            time.sleep(backoff)
+        except KeyboardInterrupt:
+            break
+        backoff = min(backoff * 2, 10.0)
+
+    if raw_fh is not None:
+        raw_fh.flush()
+        raw_fh.close()
+    printer.note(stats.summary(raw_path))
+    return 0
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return run(args)
+    except DeviceTrouble as exc:
+        warn(str(exc))
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:                        # noqa: BLE001
+            pass
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

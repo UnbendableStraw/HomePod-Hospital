@@ -296,8 +296,50 @@ private struct FactoryCalibrationValues: View {
     }
 }
 
+/// What the HomePod reports over USB in DFU, decoded: the same rows and icons
+/// the ramdisk report uses, so the two read alike. Collapsed by default — on a
+/// healthy retail pod there is nothing here anyone needs to act on.
+struct DFUBannerSection: View {
+    let report: DFUBannerReport
+    @State private var expanded = false
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(report.rows) { row in DiagRowView(row: row) }
+                Text(report.serial.raw)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6)
+        } label: {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: report.warnings.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(report.warnings.isEmpty ? Color.secondary : Color.orange)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("What it reports in DFU").font(.callout.weight(.medium))
+                    Text(report.headline)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    // Item 17: a soft-demoted CPFM must never be decrypted with.
+                    if let guardText = report.decryptGuard {
+                        Label(guardText, systemImage: "lock.slash.fill")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(DFUBannerReport.cpfmEnumerationNote)
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .font(.callout)
+    }
+}
+
 /// One row: icon, label, value, and the optional explanation underneath.
-private struct DiagRowView: View {
+struct DiagRowView: View {
     let row: DiagRow
 
     var body: some View {

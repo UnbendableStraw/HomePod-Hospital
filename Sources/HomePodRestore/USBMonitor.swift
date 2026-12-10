@@ -4,8 +4,15 @@ import IOKit.usb
 import HomePodRestoreCore
 
 /// Watches for Apple mobile devices (HomePods in DFU / recovery / restore
-/// mode) on every USB port. Polling once a second is simple and reliable
-/// across the frequent re-enumerations a restore causes.
+/// mode, and booted into audioOS) on every USB port. Polling once a second is
+/// simple and reliable across the frequent re-enumerations a restore causes.
+///
+/// A booted pod is "AudioAccessory" with product ID 0x12AC or 0x12B0 and its
+/// 40-hex UDID as the serial string (R46.2, R46.3) — both inside the 0x12xx
+/// range matched below, so nothing here has to know the two IDs; the mode
+/// comes from `ConnectedDevice.mode`, which reads the serial. The serial is
+/// what the Device Log, NAND health and crash-report pull hand to lockdown
+/// tools, so it is read from both property names IOKit has used for it.
 final class USBMonitor {
     private let queue = DispatchQueue(label: "HomePodRestore.USBMonitor")
     private var timer: DispatchSourceTimer?
@@ -51,8 +58,10 @@ final class USBMonitor {
                       (0x1200...0x12FF).contains(pid) else { continue }
                 let location = UInt32(truncatingIfNeeded: intProperty(service, kUSBDevicePropertyLocationID) ?? 0)
                 if found.contains(where: { $0.locationID == location }) { continue }
-                let serial = stringProperty(service, kUSBSerialNumberString) ?? ""
-                let name = stringProperty(service, kUSBProductString) ?? "Apple device"
+                let serial = stringProperty(service, kUSBSerialNumberString)
+                    ?? stringProperty(service, "USB Serial Number") ?? ""
+                let name = stringProperty(service, kUSBProductString)
+                    ?? stringProperty(service, "USB Product Name") ?? "Apple device"
                 var speed = intProperty(service, "Device Speed")
                 if speed == nil, let s = intProperty(service, "USBSpeed") {
                     // IOUSBHost: 1 full, 2 low, 3 high, 4+ super → legacy 0 low, 1 full, 2 high, 3 super
