@@ -17,8 +17,17 @@
 #   NICOTINE_PAYLOAD_DIR=<dir>             bundle that ready-made payload instead of building one
 #   NICOTINE_SRC_IPSW=<18.3.ipsw>          the audioOS IPSW to build from (else a local copy is
 #                                          looked for, else it is downloaded once, about 3.4 GB)
-#   SIGN_ID="Developer ID Application: …"  sign with your certificate (default: ad-hoc)
+#   SIGN_ID=auto                           sign with the "Developer ID Application" certificate in
+#                                          your keychain (or give its full name or hash). Default:
+#                                          ad-hoc, which only suits the Mac it was built on.
+#   NOTARY_PROFILE=<name>                  also have Apple notarize the app and staple the ticket
+#                                          (the name given to `xcrun notarytool store-credentials`)
+#   BUNDLE_SSH_OVERLAY=1|scripts|0         the SSH-ramdisk overlay inside the app: all of it, only
+#                                          the hpdiag-* scripts, or nothing. Default: all of it,
+#                                          and "scripts" when NOTARY_PROFILE is set (see below).
 #   VERSION=1.0.0                          version string
+#
+# Signing and notarizing, with the one-time set-up: docs/signing.md.
 #
 # Requires Xcode or the Command Line Tools (swift 5.9+).
 set -euo pipefail
@@ -51,8 +60,32 @@ cp "$ROOT/nicotine/prebuilt/0x7000.im4m" "$APP/Contents/Resources/nicotine-0x700
 # Generic A8 (CPID 0x7000) APTicket for checkm8 boot of the SSH ramdisk.
 [ -f "$ROOT/scripts/apticket-0x7000.shsh" ] && cp "$ROOT/scripts/apticket-0x7000.shsh" "$APP/Contents/Resources/apticket-0x7000.shsh"
 # Ship the SSH-ramdisk overlay (dropbear + host keys + launch item) if assembled.
+# A notarized app gets the hpdiag-* scripts only. The rest of an assembled overlay is other
+# people's programs for the HomePod: Apple's notary refuses an app with any program in it that
+# is not signed with the Developer ID, and signing those would change what the pod is given.
+# The app then builds its ramdisk from a complete overlay in Application Support, if there is
+# one (scripts/install-ssh-overlay.sh puts yours there).
+OVERLAY_MODE="${BUNDLE_SSH_OVERLAY:-}"
+if [ -z "$OVERLAY_MODE" ]; then
+  if [ -n "${NOTARY_PROFILE:-}" ]; then OVERLAY_MODE=scripts; else OVERLAY_MODE=1; fi
+fi
+OVERLAY_NOTE=""
 if [ -d "$ROOT/scripts/ssh-ramdisk-overlay" ]; then
-  cp -R "$ROOT/scripts/ssh-ramdisk-overlay" "$APP/Contents/Resources/ssh-ramdisk-overlay"
+  case "$OVERLAY_MODE" in
+    1)
+      cp -R "$ROOT/scripts/ssh-ramdisk-overlay" "$APP/Contents/Resources/ssh-ramdisk-overlay" ;;
+    scripts)
+      mkdir -p "$APP/Contents/Resources/ssh-ramdisk-overlay/usr/local/bin"
+      [ -f "$ROOT/scripts/ssh-ramdisk-overlay/README.md" ] && cp "$ROOT/scripts/ssh-ramdisk-overlay/README.md" "$APP/Contents/Resources/ssh-ramdisk-overlay/"
+      for f in "$ROOT/scripts/ssh-ramdisk-overlay/usr/local/bin"/hpdiag-*; do
+        [ -f "$f" ] && cp "$f" "$APP/Contents/Resources/ssh-ramdisk-overlay/usr/local/bin/"
+      done
+      if [ -e "$ROOT/scripts/ssh-ramdisk-overlay/usr/local/bin/dropbear" ]; then
+        OVERLAY_NOTE="Note: the app carries the hpdiag-* scripts only. The pod-side programs of your SSH-ramdisk overlay are not in it; run scripts/install-ssh-overlay.sh on a Mac that should build SSH ramdisks."
+      fi ;;
+    0) ;;
+    *) echo "BUNDLE_SSH_OVERLAY must be 1, scripts or 0 (got: $OVERLAY_MODE)"; exit 1 ;;
+  esac
 fi
 # The 13.4.8 (17M61) build recipe: the user's own makeipsw13.sh and
 # ota_payload_extract.py. The 17M61 keys and the patched asr are private and
@@ -188,18 +221,9 @@ if [ "${BUNDLE_NICOTINE:-1}" = "1" ]; then
   fi
 fi
 
-echo "==> Signing ($SIGN_ID)"
-if [ -d "$APP/Contents/Frameworks" ]; then
-  find "$APP/Contents/Frameworks" -name "*.dylib" -exec codesign --force --timestamp=none -s "$SIGN_ID" {} \;
-fi
-if [ -d "$APP/Contents/Resources/bin" ]; then
-  find "$APP/Contents/Resources/bin" -type f -perm +111 -exec codesign --force --timestamp=none -s "$SIGN_ID" {} \;
-fi
-if [ "$SIGN_ID" = "-" ]; then
-  codesign --force -s - "$APP"
-else
-  codesign --force --options runtime --timestamp -s "$SIGN_ID" "$APP"
-fi
+# Signs (and with NOTARY_PROFILE notarizes and staples) before the zip is made, so the zip
+# holds the finished app.
+SIGN_ID="$SIGN_ID" NOTARY_PROFILE="${NOTARY_PROFILE:-}" bash "$ROOT/scripts/sign-app.sh" "$APP"
 
 echo "==> Packaging"
 cd "$ROOT/dist"
@@ -211,5 +235,7 @@ echo "Built: $APP ($(du -sh "$APP" | awk '{print $1}'))"
 [ -d "$APP/Contents/Resources/bin" ] && echo "       with tools inside for: $(cat "$APP/Contents/Resources/bin/ARCHS" 2>/dev/null || echo unknown) (other CPUs fall back to the installer)"
 echo "Zip:   $ROOT/dist/HomePod-Hospital-$VERSION.zip"
 [ -d "$ROOT/dist/HomePod Restore.app" ] && echo "Note: dist/ still holds the old \"HomePod Restore.app\" from before the rename. It is not updated any more; delete it when you like."
-[ "$SIGN_ID" = "-" ] && echo "Note: ad-hoc signed. Other Macs will need right-click → Open the first time (or notarize with a Developer ID)."
+[ -n "$OVERLAY_NOTE" ] && echo "$OVERLAY_NOTE"
+[ "$SIGN_ID" = "-" ] && echo "Note: ad-hoc signed, which suits this Mac only. For other Macs: SIGN_ID=auto NOTARY_PROFILE=<name> (docs/signing.md)."
+[ "$SIGN_ID" != "-" ] && [ -z "${NOTARY_PROFILE:-}" ] && echo "Note: signed but not notarized. A Mac that downloads this zip will still be warned; add NOTARY_PROFILE=<name> (docs/signing.md)."
 exit 0

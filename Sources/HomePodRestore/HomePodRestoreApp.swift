@@ -51,4 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
     }
+
+    /// Nothing the app started outlives it. Without this a tool still running when the app
+    /// quits (idevicerestore above all) is handed to launchd and stays until the Mac restarts.
+    func applicationWillTerminate(_ notification: Notification) {
+        RunningTools.stopAll()
+    }
 }

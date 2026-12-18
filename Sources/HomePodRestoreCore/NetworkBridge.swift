@@ -54,13 +54,20 @@ public struct NetworkBridge: Sendable, Equatable {
             return parts.count == 4 && parts.allSatisfy { UInt8($0) != nil }
         }
 
-        /// nil when a pod can push its report there; otherwise what is wrong, in one sentence.
-        public var problem: String? {
+        /// What is wrong with the address, in one sentence; nil when a portal-only bridge can
+        /// be started for it. (The bridge needs no token: that is baked into the test payload.)
+        public var addressProblem: String? {
             if url.isEmpty { return "No PORTAL_URL in portal.env yet." }
             if !url.lowercased().hasPrefix("http://") {
                 return "PORTAL_URL has to be the portal's plain http:// address on your own network: a HomePod has no way to use https."
             }
             if !hostIsNumeric { return "PORTAL_URL has to use a numeric address (like 192.168.1.20): a HomePod can't look names up through the bridge." }
+            return nil
+        }
+
+        /// nil when a pod can push its report there; otherwise what is wrong, in one sentence.
+        public var problem: String? {
+            if let addressProblem { return addressProblem }
             if !hasToken { return "No PORTAL_TOKEN in portal.env yet. Make one on the portal's Tests page." }
             return nil
         }
@@ -98,12 +105,15 @@ public struct NetworkBridge: Sendable, Equatable {
     }
 
     /// `osascript -e` source: the command above behind macOS's administrator prompt.
-    public func appleScript(for action: Action) -> String {
+    /// `automatic`: nobody pressed a button (a pod came up and "start by itself" is on), so the
+    /// prompt says why it appeared.
+    public func appleScript(for action: Action, automatic: Bool = false) -> String {
         let cmd = shellCommand(for: action)
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let why = action == .start ? "HomePod Hospital wants to share this Mac's network with the HomePod."
+        var why = action == .start ? "HomePod Hospital wants to share this Mac's network with the HomePod."
                                    : "HomePod Hospital wants to stop sharing this Mac's network with the HomePod."
+        if automatic { why = "A HomePod came up on the USB cable. " + why }
         return "do shell script \"\(cmd)\" with prompt \"\(why)\" with administrator privileges"
     }
 
@@ -115,6 +125,45 @@ public struct NetworkBridge: Sendable, Equatable {
     /// which needs no privileges).
     public static func looksActive(stateFileExists: Bool, forwarding: String) -> Bool {
         stateFileExists && forwarding.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+    }
+
+    // MARK: starting by itself when a pod comes up
+
+    /// Does this Mac have an address on the pod's USB network? `ifconfig` is what `/sbin/ifconfig`
+    /// printed. The pod hands the Mac one (172.16.42.2) when its USB network comes up, and that
+    /// interface goes away with the pod, so this says "a pod is on the cable" without sending
+    /// anything anywhere. It is the test `setup-network.sh` uses to find the interface.
+    public static func podLinkPresent(ifconfig: String, podAddress: String = NicotinePod.usbAddress) -> Bool {
+        guard let dot = podAddress.lastIndex(of: ".") else { return false }
+        return ifconfig.contains("inet " + podAddress[...dot])      // "inet 172.16.42."
+    }
+
+    /// One try per arrival. A pod counts as arrived the first time it answers after its USB
+    /// network appeared, and not again until that network has gone and come back. So a cancelled
+    /// prompt, a failed start or a deliberate "Stop sharing" is not answered with another prompt
+    /// while the same pod sits there.
+    public struct AutoStart: Sendable, Equatable {
+        /// The pod on the cable has been counted already.
+        public private(set) var counted = false
+
+        public init() {}
+
+        /// No pod on the cable: the next one is new.
+        public mutating func linkGone() { counted = false }
+
+        /// Is it worth asking the pod (one `curl`) on this look?
+        public var needsAsking: Bool { !counted }
+
+        /// The pod answered. True the first time since its network appeared.
+        public mutating func podAnswered() -> Bool {
+            if counted { return false }
+            counted = true
+            return true
+        }
+
+        /// A pod has just arrived: start sharing? Not when it is on already (it stays on from
+        /// one pod to the next) and not across a start or stop that is under way.
+        public static func shouldStart(bridgeOn: Bool, busy: Bool) -> Bool { !bridgeOn && !busy }
     }
 
     /// What to tell the user after the script ran. `output` is what `osascript` printed: on

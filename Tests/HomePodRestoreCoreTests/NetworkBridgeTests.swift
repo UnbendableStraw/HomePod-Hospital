@@ -71,6 +71,38 @@ final class NetworkBridgeTests: XCTestCase {
         XCTAssertEqual(NetworkBridge.tidy("plain line (not a status)"), "plain line (not a status)")
     }
 
+    func testStartingByItself() {
+        let withPod = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255\nen7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tether 02:00:00:00:00:01\n\tinet 172.16.42.2 netmask 0xffffff00 broadcast 172.16.42.255\n"
+        XCTAssertTrue(NetworkBridge.podLinkPresent(ifconfig: withPod))
+        XCTAssertFalse(NetworkBridge.podLinkPresent(ifconfig: withPod.replacingOccurrences(of: "inet 172.16.42.2 ", with: "inet 172.16.4.2 ")))
+        // The broadcast address of some other network is not a pod.
+        XCTAssertFalse(NetworkBridge.podLinkPresent(ifconfig: "en0: flags\n\tinet 10.0.0.5 netmask 0xff000000 broadcast 172.16.42.255\n"))
+        XCTAssertFalse(NetworkBridge.podLinkPresent(ifconfig: ""))
+
+        var auto = NetworkBridge.AutoStart()
+        XCTAssertTrue(auto.needsAsking)
+        XCTAssertTrue(auto.podAnswered(), "first answer since the cable came up")
+        XCTAssertFalse(auto.needsAsking, "the same pod is not asked again")
+        XCTAssertFalse(auto.podAnswered(), "and never counts twice, whatever happened to the first try")
+        auto.linkGone()
+        XCTAssertTrue(auto.needsAsking)
+        XCTAssertTrue(auto.podAnswered(), "the next pod is a new arrival")
+
+        XCTAssertTrue(NetworkBridge.AutoStart.shouldStart(bridgeOn: false, busy: false))
+        XCTAssertFalse(NetworkBridge.AutoStart.shouldStart(bridgeOn: true, busy: false), "sharing stays on between pods: no second prompt")
+        XCTAssertFalse(NetworkBridge.AutoStart.shouldStart(bridgeOn: false, busy: true))
+
+        let bridge = NetworkBridge(script: URL(fileURLWithPath: "/x/setup-network.sh"))
+        XCTAssertTrue(bridge.appleScript(for: .start, automatic: true).contains("with prompt \"A HomePod came up on the USB cable. HomePod Hospital wants"))
+        XCTAssertFalse(bridge.appleScript(for: .start).contains("came up"))
+
+        // Starting needs the address, not the token.
+        let noToken = NetworkBridge.PortalSettings.parse("PORTAL_URL=http://192.168.1.20:5050")
+        XCTAssertNil(noToken.addressProblem)
+        XCTAssertNotNil(noToken.problem)
+        XCTAssertNotNil(NetworkBridge.PortalSettings.parse("PORTAL_URL=http://studio.local:5050\nPORTAL_TOKEN=x").addressProblem)
+    }
+
     func testPodStatus() throws {
         let waiting = try XCTUnwrap(PodSelfTestStatus.parse(Data(#"{"ok":true,"upload":{"tries": 3, "detail": "Network unreachable. Waiting", "state": "waiting", "time": 1},"state": "done", "step": "", "verdict": "warn", "time": 2}"#.utf8)))
         XCTAssertEqual(waiting.upload, "waiting")

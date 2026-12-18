@@ -88,6 +88,17 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
     private let onUpdate: @Sendable (Snapshot) -> Void
     private var lastEmit = Date.distantPast
 
+    /// Once the restore is over (`RestoreLogParser.ending`) idevicerestore gets this long, with
+    /// no sign of work, to exit by itself before the job ends it. Its clean-up normally takes a
+    /// second or two.
+    var overGrace: TimeInterval = 20
+    /// ...and this long once it has said its last word ("DONE", "RESTORE FAILED").
+    var lastWordGrace: TimeInterval = 5
+    private var overSince: Date?
+    private var lastWordSince: Date?
+    private var lastWorkAt = Date.distantPast
+    private var workLinesSeen = 0
+
     public init(kind: Kind, ecid: UInt64, locationID: UInt32, firmware: FirmwareItem?, gasterTargetsECID: Bool,
                 onUpdate: @escaping @Sendable (Snapshot) -> Void) {
         self.kind = kind
@@ -251,7 +262,8 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
                              problems.map(\.headline).joined(separator: " "))
     }
 
-    private func runIdevicerestore(firmware: FirmwareItem) async throws {
+    /// (Not private: the tests run it with a stand-in idevicerestore.)
+    func runIdevicerestore(firmware: FirmwareItem) async throws {
         guard let tool = ToolLocator.locate(.idevicerestore)?.url else {
             throw JobError.message("idevicerestore isn't installed. Open Setup to install the tools.")
         }
@@ -281,11 +293,35 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
                 }
             }
         }
+        // Reaper: when the restore is over and idevicerestore will not go, end it. It does not
+        // always exit by itself: after the pod's final status its clean-up can wait for ever on
+        // a connection the pod has dropped, and after a failure status that carries no error
+        // code it simply goes on listening. Left alone it runs until the Mac restarts.
+        let reaper = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self, runner.isRunning else { continue }
+                let now = Date()
+                let stale: (line: String, seconds: Int)? = self.lock.sync {
+                    guard let over = self.overSince else { return nil }
+                    let idle = now.timeIntervalSince(max(over, self.lastWorkAt))
+                    if let said = self.lastWordSince, now.timeIntervalSince(said) >= self.lastWordGrace {
+                        return (self.parser.endingLine ?? "", Int(now.timeIntervalSince(over)))
+                    }
+                    return idle >= self.overGrace ? (self.parser.endingLine ?? "", Int(now.timeIntervalSince(over))) : nil
+                }
+                guard let stale else { continue }
+                self.writeLog("[idevicerestore was still running \(stale.seconds)s after the restore ended (\"\(stale.line)\"): stopping it]\n")
+                runner.reap()
+                return
+            }
+        }
         let result = try await runner.run { [weak self] line in
             lastLineAt.value = Date()
             self?.handle(line: line)
         }
         watchdog.cancel()
+        reaper.cancel()
         let p: RestoreLogParser = lock.sync { current = nil; return parser }
         writeLog("[idevicerestore exit \(result.exitCode) after \(Int(Date().timeIntervalSince(started)))s]\n")
 
@@ -305,7 +341,8 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
         if let issue = p.primaryIssue {
             throw JobError.issue(issue.id, issue.title)
         }
-        throw JobError.message(p.lastError.map { "The restore stopped: \($0)" } ?? "The restore stopped unexpectedly (exit code \(result.exitCode)).")
+        let why = p.lastError ?? (p.ending == .failed ? p.endingLine : nil)
+        throw JobError.message(why.map { "The restore stopped: \($0)" } ?? "The restore stopped unexpectedly (exit code \(result.exitCode)).")
     }
 
     private func runTool(_ tool: URL, _ args: [String], timeout: TimeInterval) async throws -> (Bool, String) {
@@ -327,6 +364,11 @@ public final class RestoreJob: @unchecked Sendable, Identifiable {
         writeLog(line + "\n")
         lock.lock()
         let changed = parser.consume(line)
+        if parser.workLines != workLinesSeen { workLinesSeen = parser.workLines; lastWorkAt = Date() }
+        if parser.ending != nil {
+            if overSince == nil { overSince = Date() }
+            if parser.saidLastWord, lastWordSince == nil { lastWordSince = Date() }
+        }
         snapshot.phase = max(snapshot.phase, parser.phase)
         snapshot.phaseProgress = parser.phaseProgress
         snapshot.overallProgress = parser.overallProgress

@@ -380,6 +380,9 @@ struct NicotineView: View {
             Toggle("Repair portal only: the HomePod can reach the portal and nothing else", isOn: $model.nicotine.bridgePortalOnly)
                 .font(.callout)
                 .disabled(state.bridgeOn || state.bridgeBusy != nil)
+            Toggle("Start by itself when a HomePod comes up on the cable", isOn: $model.nicotineBridgeAutoStart)
+                .font(.callout)
+                .disabled(!model.hasNetworkBridgeScript)
             HStack {
                 Button { model.setNetworkBridge(!state.bridgeOn) } label: {
                     Label(state.bridgeOn ? "Stop sharing" : "Share network with the HomePod",
@@ -406,7 +409,7 @@ struct NicotineView: View {
                     .foregroundStyle(Color.orange)
                     .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
-            Text("A HomePod booted with the test payload files its own bench-test report in the repair portal once it has a network. macOS asks for an administrator password, because sharing loads a firewall rule; it is undone by Stop sharing or by restarting this Mac. The portal's address and upload token come from ~/.config/homepod-hospital/portal.env.")
+            Text("A HomePod booted with the test payload files its own bench-test report in the repair portal once it has a network. macOS asks for an administrator password, because sharing loads a firewall rule; it is undone by Stop sharing or by restarting this Mac. Started by itself, it still asks, but once and not for every HomePod: sharing stays on from one HomePod to the next. The portal's address and upload token come from ~/.config/homepod-hospital/portal.env.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }

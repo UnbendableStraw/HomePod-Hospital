@@ -121,7 +121,7 @@ extension AppModel {
     /// change never needs a ramdisk rebuild. Empty when the overlay isn't
     /// there; diagnostics then rely on what the ramdisk carries.
     func bundledDiagScripts() -> [DiagScript] {
-        let dir = SSHRamdiskBuilder.overlayDirectory.appendingPathComponent("usr/local/bin", isDirectory: true)
+        let dir = SSHRamdiskBuilder.overlayScriptsDirectory.appendingPathComponent("usr/local/bin", isDirectory: true)
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return [] }
         return names.filter { $0.hasPrefix("hpdiag-") }.sorted().compactMap { name in
             guard let data = try? Data(contentsOf: dir.appendingPathComponent(name)), !data.isEmpty else { return nil }

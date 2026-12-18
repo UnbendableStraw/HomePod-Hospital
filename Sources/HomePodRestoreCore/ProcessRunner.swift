@@ -40,6 +40,9 @@ public final class ProcessRunner: @unchecked Sendable {
     /// Starts the process and returns when it exits. `onLine` is called on a
     /// background queue for every line of output.
     public func run(onLine: @escaping @Sendable (String) -> Void) async throws -> Result {
+        // Stopped before it was started (Stop pressed while the job was between two tools):
+        // do not start it at all.
+        if lock.sync({ cancelled }) { return Result(exitCode: -1, output: "", wasCancelled: true) }
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
@@ -72,6 +75,7 @@ public final class ProcessRunner: @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Result, Error>) in
             process.terminationHandler = { [weak self] p in
+                RunningTools.remove(p)
                 // Give the reader a moment to hit EOF (a grandchild might keep the pipe open).
                 _ = readerDone.wait(timeout: .now() + 3)
                 guard let self else { return }
@@ -83,7 +87,10 @@ public final class ProcessRunner: @unchecked Sendable {
             }
             do {
                 try process.run()
+                RunningTools.add(process)
                 readThread.start()
+                // Stop arrived while the process was being started: it found nothing to signal.
+                if lock.sync({ cancelled }) { signalToStop() }
             } catch {
                 process.terminationHandler = nil
                 cont.resume(throwing: error)
@@ -92,8 +99,13 @@ public final class ProcessRunner: @unchecked Sendable {
     }
 
     /// Asks the process to stop (SIGINT first so tools can clean up, then SIGTERM, then SIGKILL).
+    /// Called before the process has started, it keeps it from starting.
     public func cancel() {
         lock.lock(); cancelled = true; lock.unlock()
+        signalToStop()
+    }
+
+    private func signalToStop() {
         guard process.isRunning else { return }
         process.interrupt()
         let p = process
@@ -102,6 +114,18 @@ public final class ProcessRunner: @unchecked Sendable {
         }
         // SIGKILL can't be blocked or ignored — last resort.
         DispatchQueue.global().asyncAfter(deadline: .now() + 6) {
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+    }
+
+    /// Ends a tool that has nothing left to do and will not go by itself: SIGTERM, then SIGKILL
+    /// after `grace` seconds. This is not the user's Stop: the result does not say "cancelled".
+    /// (idevicerestore catches SIGINT and SIGTERM and only notes them, so it takes the SIGKILL.)
+    public func reap(grace: TimeInterval = 2) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let p = process
+        DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
             if p.isRunning { kill(p.processIdentifier, SIGKILL) }
         }
     }
@@ -137,6 +161,37 @@ public final class ProcessRunner: @unchecked Sendable {
     private func writeLogData(_ d: Data) {
         guard let h = logHandle else { return }
         h.write(d)
+    }
+}
+
+/// Every tool the app has started through `ProcessRunner` and not yet seen exit, so that none of
+/// them outlives the app. A child process is not ended when its parent quits: macOS hands it to
+/// launchd and it runs on. idevicerestore in particular then sits there for good.
+public enum RunningTools {
+    private static let lock = NSLock()
+    private static var running: [ObjectIdentifier: Process] = [:]
+
+    static func add(_ p: Process) { lock.sync { running[ObjectIdentifier(p)] = p } }
+    static func remove(_ p: Process) { lock.sync { running[ObjectIdentifier(p)] = nil } }
+
+    /// How many are running right now.
+    public static var count: Int { lock.sync { running.values.filter(\.isRunning).count } }
+
+    /// For the moment the app quits. Ends every tool still running: SIGTERM, a wait of at most
+    /// `grace` seconds for them to go, then SIGKILL for whatever is left (that one cannot be
+    /// caught, and it is delivered even though the app is gone a moment later). Returns how
+    /// many there were. Blocks the caller for at most `grace` seconds.
+    @discardableResult
+    public static func stopAll(grace: TimeInterval = 1.5) -> Int {
+        let all = lock.sync { Array(running.values) }.filter(\.isRunning)
+        guard !all.isEmpty else { return 0 }
+        all.forEach { $0.terminate() }
+        let deadline = Date().addingTimeInterval(max(0, grace))
+        while Date() < deadline, all.contains(where: \.isRunning) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        for p in all where p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        return all.count
     }
 }
 

@@ -127,8 +127,13 @@ do_start() {
     # Remember whether pf was already on, so "stop" can put things back.
     # HomePod Hospital runs this whole script as root, so the note in /tmp is made
     # fresh (never written through something another account left there).
+    # A start while sharing is already on keeps the first note: by now pf is on because of us.
     local pf_was=0
-    if sudo pfctl -s info 2>/dev/null | grep -q "Status: Enabled"; then pf_was=1; fi
+    if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] && grep -qx "pf_was_enabled=[01]" "$STATE_FILE"; then
+        pf_was=$(sed -n 's/^pf_was_enabled=\([01]\)$/\1/p' "$STATE_FILE" | head -1)
+    elif sudo pfctl -s info 2>/dev/null | grep -q "Status: Enabled"; then
+        pf_was=1
+    fi
     rm -f "$STATE_FILE" 2>/dev/null || sudo rm -f "$STATE_FILE"
     ( set -C; echo "pf_was_enabled=$pf_was" > "$STATE_FILE" )
 

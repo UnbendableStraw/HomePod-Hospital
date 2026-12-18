@@ -87,6 +87,25 @@ public struct RestoreLogParser: Sendable {
     public private(set) var lastError: String?
     public private(set) var lineCount = 0
 
+    /// The restore is over as far as the HomePod is concerned, by idevicerestore's own account.
+    public enum Ending: Sendable, Equatable {
+        /// "Status: Restore Finished": the pod is done and the tool has only its clean-up left.
+        case finished
+        /// The pod sent a final status other than "finished", or the tool said it is giving up.
+        case failed
+    }
+    /// nil while the restore is going. Once set, idevicerestore has nothing left to do for the
+    /// pod, but it does not always exit: its clean-up can wait for ever on a connection the pod
+    /// has dropped, and after a failure status without an error code it goes on listening.
+    public private(set) var ending: Ending?
+    /// The line that ended it, for the log.
+    public private(set) var endingLine: String?
+    /// The tool has said its last word ("DONE", "RESTORE FAILED", "ERROR: Unable to restore
+    /// device"): all that follows in its source is the return from main.
+    public private(set) var saidLastWord = false
+    /// Goes up with every line that shows the restore working (a progress bar, a new step).
+    public private(set) var workLines = 0
+
     private var currentOperation: Int?
     private var inHardwareBlock = false
     private var nandStart: Date?
@@ -124,10 +143,12 @@ public struct RestoreLogParser: Sendable {
             issues.append(issue)
         }
         if line.hasPrefix("ERROR:") || line.hasPrefix("ERROR ") { lastError = line }
+        let endedHere = noteEnding(line)
 
         // Progress bar: "[=====      ]  45.0%"
         if line.hasPrefix("["), let pct = Self.parsePercent(line) {
             phaseProgress = pct / 100.0
+            workLines += 1
             return before.1 != phaseProgress
         }
 
@@ -165,6 +186,7 @@ public struct RestoreLogParser: Sendable {
 
         // Restore operations: "Restoring image (13)"
         if let (name, op) = Self.parseOperation(line) {
+            if !endedHere { workLines += 1 }        // "Unhandled status message (9)" has the same shape
             currentOperation = op
             if nandStart != nil && op != 28, let start = nandStart {
                 hardware.nandWaitSeconds = now().timeIntervalSince(start)
@@ -195,6 +217,28 @@ public struct RestoreLogParser: Sendable {
         }
 
         return before.0 != phase || before.1 != phaseProgress || before.2 != statusLine
+    }
+
+    /// idevicerestore's own words for "the restore is over" (src/restore.c and
+    /// src/idevicerestore.c at the commit the app installs). "Status: ..." is printed only for
+    /// the final status message the pod's restore software sends.
+    @discardableResult
+    private mutating func noteEnding(_ line: String) -> Bool {
+        var over: Ending?
+        if line.hasPrefix("Status: Restore Finished") || line == "DONE" {
+            over = .finished
+        } else if line.hasPrefix("Status: ") || line.hasPrefix("Unhandled status message (")
+                    || line.hasPrefix("ERROR: Unable to successfully restore device")
+                    || line.hasPrefix("ERROR: Could not read data (")
+                    || line.hasPrefix("ERROR: Unable to restore device") || line == "RESTORE FAILED" {
+            over = .failed
+        }
+        guard let over else { return false }
+        if ending == nil { ending = over; endingLine = line }
+        if line == "DONE" || line == "RESTORE FAILED" || line.hasPrefix("ERROR: Unable to restore device") {
+            saidLastWord = true
+        }
+        return true
     }
 
     private mutating func advance(to p: RestorePhase) {

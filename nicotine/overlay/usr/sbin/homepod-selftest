@@ -11,10 +11,10 @@
 
 Reads only, with these exceptions, which are the point of the test: it scans for WiFi
 networks, reads one byte from each of the two microphone converters, blinks the two symbol
-lights, and (unless --quiet or homepod.selftest.quiet) plays sound: one second of quiet tone
-on each of the eight drivers through the amplifier daemon's own test routine, then two
-frequency sweeps through the normal playback chain. It never writes to the pod's flash and
-never scans an I2C bus (probing disturbs the power chip and the top panel).
+lights, and (unless --quiet or homepod.selftest.quiet) plays sound: a tone from one driver at
+a time (the woofer, then each of the seven tweeters with the player's own "solo" switch), then
+two frequency sweeps, all through the normal playback chain. It never writes to the pod's
+flash and never scans an I2C bus (probing disturbs the power chip and the top panel).
 
 The report is plain JSON, "schema": "homepod-selftest/1". With PORTAL_URL and PORTAL_TOKEN in
 /etc/homepod-selftest.conf the pod posts it to the repair portal by itself and keeps trying
@@ -32,6 +32,7 @@ import glob
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -43,19 +44,18 @@ RUN = E("SELFTEST_RUN", "/run/homepod")
 DT = E("SELFTEST_DT", "/proc/device-tree")
 SYS = E("SELFTEST_SYS", "/sys")
 PROC = E("SELFTEST_PROC", "/proc")
-AUDIO_PY = E("SELFTEST_AUDIO_PY", "/opt/audio/homepod-audio.py")
-AUDIO_ARGS = E("SELFTEST_AUDIO_ARGS", "").split()
+DEV = E("SELFTEST_DEV", "/dev")
 AMP = E("SELFTEST_AMP", "127.0.0.1:7001")
 CONF = E("SELFTEST_CONF", "/etc/homepod-selftest.conf")
 WAIT = float(E("SELFTEST_WAIT", "1"))            # scale for every wait (tests set 0.02)
 RESULT = os.path.join(RUN, "selftest.json")
 STATE = os.path.join(RUN, "selftest.state")
-SUITE_VERSION = "1"
+SUITE_VERSION = "2"
 UPLOAD = os.path.join(RUN, "selftest.upload")
 CHIME = E("SELFTEST_CHIME", "/usr/libexec/homepod-chime")
 TMP = E("SELFTEST_TMP", "/tmp")
-LISTEN_TONES = ("Eight one-second tones, the woofer first (low), then tweeters 1 to 7 (rising pitch): "
-                "a missing or distorted one is a bad driver or amplifier channel.")
+LISTEN_TONES = ("First a low tone from the woofer, then the same 1 kHz tone from each of the seven tweeters in turn, "
+                "moving around the ring: a missing, quieter or distorted one is a bad driver or amplifier channel.")
 LISTEN_SWEEPS = ("Then two sweeps through the whole speaker, 20 Hz to 20 kHz and a slow one through the bass: "
                  "listen for buzzes, rattles and air leaks at a particular pitch.")
 LOOK = "The + and - on top light one after the other for two seconds each."
@@ -92,6 +92,11 @@ def rd(path, limit=4096):
 
 def text(path, limit=4096):
     return rd(path, limit).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def keyvals(out):
+    """KEY=value lines as a dict."""
+    return dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
 
 
 def amp_call(path, post=False, timeout=5):
@@ -144,6 +149,12 @@ def set_state(state, step="", verdict=""):
 
 
 # ------------------------------------------------------------------ checks
+# What a kernel in trouble prints. Whole phrases, case as the kernel writes them: the storage
+# controller's own boot chatter contains "PANICLOG" on every healthy pod.
+KERNEL_BAD = re.compile(r"Kernel panic|\bOops\b|\bBUG:|Internal error:|Unable to handle kernel|Call trace:|SError Interrupt|Asynchronous SError")
+PMU_USUAL = (1, 32)             # error_count, error_stage
+
+
 def check_identity(r):
     serial = text(os.path.join(DT, "serial-number"), 64).replace(" ", "")
     rc, ecid = sh(["/usr/libexec/homepod-ecid"], 5)
@@ -172,17 +183,26 @@ def check_boot(r):
     except ValueError:
         pmu = None
     if isinstance(pmu, dict):
+        name = "Boot record in the power chip"
         bad = {k: v for k, v in pmu.items() if isinstance(v, int) and not isinstance(v, bool) and v > 0
                and re.search(r"err|fail|panic", k, re.I)}
-        r.add("boot.pmu", "Boot", "Boot record in the power chip", "warn" if bad else "pass",
-              ("non-zero: " + ", ".join("%s=%s" % kv for kv in sorted(bad.items()))) if bad else "no boot errors recorded", pmu)
+        count, stage = pmu.get("error_count"), pmu.get("error_stage")
+        if count == 0 or not bad:
+            r.add("boot.pmu", "Boot", name, "pass", "no boot errors recorded", pmu)
+        elif (count, stage) == PMU_USUAL:
+            # every pod looked at so far (three of three, 2026-12-16) carries exactly this
+            r.add("boot.pmu", "Boot", name, "info",
+                  "1 boot error on record, at stage 0x%02X. Every pod booted this way so far shows the same, so it is not counted against this one." % stage, pmu)
+        else:
+            r.add("boot.pmu", "Boot", name, "warn",
+                  "not the usual record (1 error at stage 0x%02X): %s" % (PMU_USUAL[1], ", ".join("%s=%s" % kv for kv in sorted(bad.items()))), pmu)
     else:
         r.add("boot.pmu", "Boot", "Boot record in the power chip", "warn", "could not read it: " + out[:200])
     r.add("boot.cmdline", "Boot", "Kernel command line", "info", text(os.path.join(PROC, "cmdline"), 400))
     rc, dm = sh("dmesg", 10)
     if rc == 0:
         lines = dm.splitlines()
-        hits = [l for l in lines if re.search(r"\b(Oops|BUG:|panic|Call trace|SError)\b", l)]
+        hits = [l for l in lines if KERNEL_BAD.search(l)]
         r.add("boot.kernel", "Boot", "Kernel log", "warn" if hits else "pass",
               ("%d line(s) worth reading" % len(hits)) if hits else "no oops, panic or SError", hits[:12] or None)
         r.logs["kernel_log_tail"] = "\n".join(lines[-120:])[-12000:]
@@ -194,7 +214,8 @@ def check_system(r):
     r.add("sys.memory", "System", "Memory", "pass" if mb >= 850 else "warn", "%d MB seen (a HomePod has 1 GB)" % mb)
     cpus = text(os.path.join(SYS, "devices/system/cpu/online"), 32)
     r.add("sys.cpus", "System", "Processor cores", "pass" if cpus in ("0-1", "0,1") else "warn", "online: %s (expected 0-1)" % (cpus or "?"))
-    buses = sorted(os.path.basename(p) for p in glob.glob(os.path.join(SYS, "class/i2c-adapter/i2c-*")))
+    buses = sorted({os.path.basename(p) for pat in ("bus/i2c/devices/i2c-*", "class/i2c-dev/i2c-*", "class/i2c-adapter/i2c-*")
+                    for p in glob.glob(os.path.join(SYS, pat))} | {os.path.basename(p) for p in glob.glob(DEV + "/i2c-*")})
     devs = {}
     for d in sorted(glob.glob(os.path.join(SYS, "bus/i2c/devices/[0-9]*-[0-9a-f]*"))):
         drv = os.path.basename(os.path.realpath(os.path.join(d, "driver"))) if os.path.islink(os.path.join(d, "driver")) else ""
@@ -213,10 +234,17 @@ def check_system(r):
         t = text(os.path.join(z, "temp"), 16)
         if t.lstrip("-").isdigit():
             temps[text(os.path.join(z, "type"), 40) or os.path.basename(z)] = round(int(t) / 1000.0, 1)
+    for f in sorted(glob.glob(os.path.join(SYS, "class/hwmon/hwmon*/temp*_input"))):
+        t = text(f, 16)
+        if t.lstrip("-").isdigit():
+            temps["%s %s" % (text(os.path.join(os.path.dirname(f), "name"), 40) or "hwmon", os.path.basename(f)[:-6])] = round(int(t) / 1000.0, 1)
     if temps:
         hot = {k: v for k, v in temps.items() if v >= 85}
-        r.add("sys.thermal", "System", "SoC temperatures", "warn" if hot else "pass",
+        r.add("sys.thermal", "System", "Processor temperature", "warn" if hot else "pass",
               ", ".join("%s %.1f C" % kv for kv in sorted(temps.items()))[:300], temps)
+    else:       # true of every Nicotine kernel so far: no thermal driver for this chip
+        r.add("sys.thermal", "System", "Processor temperature", "info",
+              "Not measured: this kernel has no temperature sensor for the processor. The amplifier board's own sensors are under Audio.")
 
 
 def check_wifi(r, cmdline):
@@ -263,11 +291,26 @@ def check_bluetooth(r, cmdline):
         rc, out = sh("homepod-bluetooth status", 8)
         r.add("bt.controller", "Bluetooth", "Bluetooth controller", "fail", "hci0 never appeared. " + out[:240])
         return
-    rc, out = sh("hciconfig hci0", 5)
-    m = re.search(r"BD Address:\s*([0-9A-F:]{17})", out)
-    up = "UP" in out
-    r.add("bt.controller", "Bluetooth", "Bluetooth controller", "pass" if m and m.group(1) != "00:00:00:00:00:00" else "warn",
-          "address %s%s" % (m.group(1) if m else "not read", ", up" if up else ""))
+    def look():
+        rc, out = sh("hciconfig hci0", 5)
+        m = re.search(r"BD Address:\s*([0-9A-F:]{17})", out)
+        addr = m.group(1) if m else ""
+        return (addr if addr != "00:00:00:00:00:00" else ""), "UP" in out
+    # hci0 appears before the firmware patch and the address are in: give those a moment
+    wait_for(lambda: look()[0], 30, 3.0)
+    addr, up = look()
+    if addr:
+        r.add("bt.controller", "Bluetooth", "Bluetooth controller", "pass", "address %s%s" % (addr, ", up" if up else ""))
+        return
+    rc, st = sh("homepod-bluetooth status", 8)
+    rc, log = sh("tail -n 30 /var/log/homepod-bluetooth.log", 5)
+    if log:
+        r.logs["bluetooth_log_tail"] = log[-5000:]
+    said = keyvals(st)
+    r.add("bt.controller", "Bluetooth", "Bluetooth controller", "warn",
+          "hci0 is there but has no address yet, so its firmware patch or address step did not finish. Service: %s. See the Bluetooth log in this report."
+          % (", ".join("%s %s" % (k, said[k]) for k in ("bluetoothd", "bluealsa", "agent") if k in said) or st[:120] or "no status"),
+          said or None)
 
 
 def amp_status():
@@ -303,81 +346,21 @@ def check_amp(r, cmdline):
     return bool(ver)
 
 
-def sweep(r, quiet, cmdline=()):
-    """One second of quiet tone on each driver, using the amplifier daemon's own /test-all.
-    The service normally runs that daemon with hpfeed in front, which turns /test-all off, so
-    the service is stopped and the daemon started on its own for the length of the sweep."""
-    name = "Speaker check, one driver at a time"
-    if quiet:
-        r.add("amp.sweep", "Audio", name, "skip", "quiet run: no sound was played")
-        return
-    sh("homepod-audio stop", 30)
-    if not wait_for(lambda: amp_status() is None, 10, 0.5):
-        r.add("amp.sweep", "Audio", name, "warn", "the audio service did not stop, so the sweep was not run")
-        return
-    proc = None
-    try:
-        proc = subprocess.Popen([sys.executable, AUDIO_PY, "--bind", "127.0.0.1", "--slot", "1"] + AUDIO_ARGS,
-                                stdin=subprocess.DEVNULL, stdout=open(os.path.join(RUN, "selftest-audio.log"), "ab"),
-                                stderr=subprocess.STDOUT, start_new_session=True)
-        st = wait_for(lambda: (lambda s: s if s and s.get("initialized") else None)(amp_status()), 40, 1.0)
-        if not st:
-            r.add("amp.sweep", "Audio", name, "fail", "the amplifier daemon did not initialise on its own")
-            return
-        before = st.get("mcu_event")
-        res = amp_call("/test-all", post=True)
-        if not res or not res.get("ok"):
-            r.add("amp.sweep", "Audio", name, "fail", "the sweep was refused: %s" % ((res or {}).get("error") or "no answer"))
-            return
-        started = time.monotonic()
-        seen_active = False
-        last = None
-        while time.monotonic() - started < 40 * max(WAIT, 0.5):
-            time.sleep(0.5 * WAIT)
-            s = amp_status()
-            if not s:
-                break
-            last = s
-            seen_active = seen_active or s.get("amp_state") == "active"
-            if not s.get("playing") and time.monotonic() - started > 2 * WAIT:
-                break
-        took = round(time.monotonic() - started, 1)
-        s = last or {}
-        problems = []
-        if s.get("playing"):
-            problems.append("still playing after %ss" % took)
-        if s.get("error"):
-            problems.append(str(s["error"]))
-        if s.get("mcu_event") and s.get("mcu_event") != before:
-            problems.append("controller event during the sweep: %s" % s["mcu_event"])
-        if not seen_active:
-            problems.append("the amplifiers never reported active")
-        data = {"seconds": took, "amp_state": s.get("amp_state"), "underruns": s.get("underruns"), "telemetry": s.get("telemetry"),
-                "tones_hz": [150] + [600 + 100 * i for i in range(1, 8)], "level_dbfs": -20}
-        if problems:
-            r.add("amp.sweep", "Audio", name, "fail", "; ".join(problems), data)
-        else:
-            r.add("amp.sweep", "Audio", name, "pass",
-                  "8 tones played with no fault reported by the amplifier controller. That is electrical only: use your ears for the drivers.", data)
-    finally:
-        if proc is not None:
-            amp_call("/stop", post=True, timeout=3)
-            proc.terminate()
-            try:
-                proc.wait(10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        rc, log = sh("tail -n 30 %s" % os.path.join(RUN, "selftest-audio.log"), 5)
-        r.logs["sweep_log_tail"] = log[-6000:]
-        sh("homepod-audio start >/dev/null 2>&1", 90)     # the frequency sweeps go through the normal service
-
-
 def check_panel(r, cmdline):
     if "homepod.nopeppy" in cmdline:
         r.add("panel.service", "Top panel", "Lights and touch service", "skip", "started with homepod.nopeppy")
         return
     rc, out = sh("homepod-glow status", 8)
-    r.add("panel.service", "Top panel", "Lights and touch service", "pass" if rc == 0 else "warn", out[:300] or "no output")
+    st = keyvals(out)
+    if rc == 0 and "running" in st:
+        line = ", ".join(x for x in ("running" if st["running"] == "yes" else "not running",
+                                     "brightness %s" % st["brightness"] if st.get("brightness") else "",
+                                     "touch %s" % st["touch"] if st.get("touch") else "",
+                                     "mode %s" % st["mode"] if st.get("mode") else "") if x)
+        r.add("panel.service", "Top panel", "Lights and touch service", "pass" if st["running"] == "yes" else "warn", line,
+              {k: st[k] for k in sorted(st) if k not in ("palettes", "modes", "effects")})
+    else:
+        r.add("panel.service", "Top panel", "Lights and touch service", "pass" if rc == 0 else "warn", out.replace("\n", "; ")[:300] or "no output")
     if rc == 0:
         rc2, out2 = sh("homepod-glow icontest", 8)
         r.add("panel.symbols", "Top panel", "Symbol lights", "info" if rc2 == 0 else "warn",
@@ -385,26 +368,14 @@ def check_panel(r, cmdline):
         if rc2 == 0:
             r.look = True
     rc, out = sh("peppy-keepalive status", 8)
-    r.add("panel.controller", "Top panel", "Panel controller keep-alive", "info" if rc == 0 else "warn", out[:300] or "no output")
+    r.add("panel.controller", "Top panel", "Panel controller keep-alive", "info" if rc == 0 else "warn", out.replace("\n", "; ")[:300] or "no output")
 
 
-def make_sweep(path, f0, f1, seconds, dbfs=-12.0):
-    """A logarithmic sine sweep as the WAV file homepod-chime plays: 16 bit, stereo, 48 kHz."""
+def write_wav(path, mono):
+    """Mono samples as the WAV file homepod-chime plays: 16 bit, stereo, 48 kHz."""
     import array
-    import math
     import struct
-    rate = 48000
-    n = int(seconds * rate)
-    amp = 32767.0 * 10 ** (dbfs / 20.0)
-    k = math.log(f1 / f0)
-    c = 2 * math.pi * f0 * seconds / k
-    fade = int(0.05 * rate)
-    sin, exp = math.sin, math.exp
-    mono = array.array("h", [int(amp * sin(c * (exp(k * i / n) - 1.0))) for i in range(n)])
-    for i in range(fade):                          # 50 ms in and out: no click
-        g = i / fade
-        mono[i] = int(mono[i] * g)
-        mono[n - 1 - i] = int(mono[n - 1 - i] * g)
+    n = len(mono)
     stereo = array.array("h", bytes(4 * n))
     stereo[0::2] = mono
     stereo[1::2] = mono
@@ -413,11 +384,159 @@ def make_sweep(path, f0, f1, seconds, dbfs=-12.0):
     data = stereo.tobytes()
     with open(path, "wb") as f:
         f.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVE" + b"fmt " +
-                struct.pack("<IHHIIHH", 16, 1, 2, rate, rate * 4, 4, 16) + b"data" + struct.pack("<I", len(data)))
+                struct.pack("<IHHIIHH", 16, 1, 2, RATE, RATE * 4, 4, 16) + b"data" + struct.pack("<I", len(data)))
         f.write(data)
 
 
+def faded(mono, seconds):
+    """Fade in and out over `seconds`: no click."""
+    fade = int(seconds * RATE)
+    n = len(mono)
+    for i in range(min(fade, n // 2)):
+        g = i / fade
+        mono[i] = int(mono[i] * g)
+        mono[n - 1 - i] = int(mono[n - 1 - i] * g)
+    return mono
+
+
+def make_sweep(path, f0, f1, seconds, dbfs=-12.0):
+    """A logarithmic sine sweep."""
+    import array
+    import math
+    n = int(seconds * RATE)
+    amp = 32767.0 * 10 ** (dbfs / 20.0)
+    k = math.log(f1 / f0)
+    c = 2 * math.pi * f0 * seconds / k
+    sin, exp = math.sin, math.exp
+    write_wav(path, faded(array.array("h", [int(amp * sin(c * (exp(k * i / n) - 1.0))) for i in range(n)]), 0.05))
+
+
+def make_tone(path, hz, seconds, dbfs, lead=0.1, tail=0.35):
+    """One steady tone with silence around it. The silence behind it matters: the player
+    returns a moment before the last of the sound has left the speaker, and the next thing
+    this test does is move the tone to another driver."""
+    import array
+    import math
+    n = int(seconds * RATE)
+    amp = 32767.0 * 10 ** (dbfs / 20.0)
+    w = 2 * math.pi * hz / RATE
+    sin = math.sin
+    tone = faded(array.array("h", [int(amp * sin(w * i)) for i in range(n)]), 0.02)
+    write_wav(path, array.array("h", bytes(2 * int(lead * RATE))) + tone + array.array("h", bytes(2 * int(tail * RATE))))
+
+
+RATE = 48000
 SWEEPS = (("full", "20 Hz to 20 kHz", 20.0, 20000.0, 18.0), ("bass", "20 Hz to 500 Hz, slow", 20.0, 500.0, 14.0))
+WOOFER_HZ, TWEETER_HZ = 100.0, 1000.0        # each well on its own side of the 400 Hz crossover
+SOLO_PROFILES = ("apple2", "apple3")         # the playback chains that have a solo switch
+
+
+class BenchVolume:
+    """The test volume for the length of a sound test, then back to what it was."""
+
+    def __enter__(self):
+        try:
+            self.vol = max(10, min(70, int(conf().get("SWEEP_VOLUME", "50"))))
+        except ValueError:
+            self.vol = 50
+        rc, was = sh("homepod-audio volume", 8)
+        m = re.search(r"\b(\d{1,3})\b", was if rc == 0 else "")
+        self.was = m.group(1) if m and 0 <= int(m.group(1)) <= 100 else None
+        sh("homepod-audio mute off", 8)
+        sh("homepod-audio volume %d" % self.vol, 8)
+        return self.vol
+
+    def __exit__(self, *exc):
+        if self.was is not None:
+            sh("homepod-audio volume %s" % self.was, 8)
+        return False
+
+
+def speaker_ready():
+    return wait_for(lambda: (lambda s: s if s and s.get("initialized") else None)(amp_status()), 60, 2.0)
+
+
+def play(path, seconds):
+    """Play one file through the normal chain. Returns "" or what went wrong."""
+    rc, out = sh([CHIME, path], int(seconds + 20))
+    return "" if rc == 0 else "the player said %s" % ((out or "exit %s" % rc)[:120])
+
+
+def set_solo(n):
+    """hpfeed's solo switch: 1 to 7 = only that tweeter plays, 0 = normal."""
+    rc, out = sh("homepod-audio tune solo=%d" % n, 8)
+    return rc == 0
+
+
+def drivers(r, quiet):
+    """One driver at a time, through the normal playback chain. A 100 Hz tone, which the
+    crossover gives to the woofer alone; then the same 1 kHz tone with the player's "solo"
+    switch on tweeter 1 to 7 in turn. Nothing here can hear the result: this is for ears.
+
+    (Until suite 2 this used the amplifier daemon's own /test-all, which picks a driver by
+    masking TDM slots. On the first pods tested, 2026-12-15, every tone came out of the whole
+    speaker. The solo switch is what the playback chain itself uses to find the tweeter order.)"""
+    name = "Speaker check, one driver at a time"
+    if quiet:
+        r.add("amp.sweep", "Audio", name, "skip", "quiet run: no sound was played")
+        return
+    if not os.access(CHIME, os.X_OK):
+        r.add("amp.sweep", "Audio", name, "skip", "this build has no player for it (%s)" % CHIME)
+        return
+    st = speaker_ready()
+    if not st:
+        r.add("amp.sweep", "Audio", name, "fail", "the speaker service is not up")
+        return
+    rc, out = sh("homepod-audio tune", 8)
+    profile = keyvals(out).get("profile") or "apple3"
+    if not set_solo(0):
+        r.add("amp.sweep", "Audio", name, "skip", "this build's player has no solo switch, so it cannot play one driver at a time")
+        return
+    if profile not in SOLO_PROFILES:
+        r.add("amp.sweep", "Audio", name, "skip",
+              "sound profile \"%s\" plays every tweeter together; this check needs %s" % (profile, " or ".join(SOLO_PROFILES)))
+        return
+    before = st.get("mcu_event")
+    low, high = os.path.join(TMP, "selftest-tone-woofer.wav"), os.path.join(TMP, "selftest-tone-tweeter.wav")
+    played, problems, vol = [], [], 0
+    started = time.monotonic()
+    try:
+        make_tone(low, WOOFER_HZ, 1.5, -12.0)
+        make_tone(high, TWEETER_HZ, 1.0, -6.0)
+        with BenchVolume() as vol:
+            for slot in range(8):                 # 0 = normal chain (the low tone reaches the woofer only)
+                label = "tweeter %d" % slot if slot else "woofer"
+                if not set_solo(slot):
+                    problems.append("%s: the solo switch was refused" % label)
+                    break
+                time.sleep(0.3 * WAIT)            # the feeder re-reads its settings 20 times a second
+                err = play(high if slot else low, 2.0)
+                if err:
+                    problems.append("%s: %s" % (label, err))
+                else:
+                    played.append(label)
+    except OSError as e:                          # no room for the two small sound files, most likely
+        problems.append("could not prepare the tones: %s" % e)
+    finally:
+        set_solo(0)                               # whatever happened: never leave one tweeter soloed
+        for path in (low, high):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    time.sleep(0.3 * WAIT)
+    s2 = amp_status() or {}
+    if s2.get("mcu_event") and s2.get("mcu_event") != before:
+        problems.append("controller event during the tones: %s" % s2["mcu_event"])
+    data = {"seconds": round(time.monotonic() - started, 1), "volume_percent": vol, "played": played,
+            "woofer_hz": WOOFER_HZ, "tweeter_hz": TWEETER_HZ, "woofer_dbfs": -12, "tweeter_dbfs": -6,
+            "profile": profile, "telemetry": s2.get("telemetry")}
+    if problems:
+        r.add("amp.sweep", "Audio", name, "fail", "; ".join(problems), data)
+    else:
+        r.add("amp.sweep", "Audio", name, "pass",
+              "woofer (%d Hz), then tweeters 1 to 7 (%d Hz each) at %d%% volume, with no fault from the amplifier controller. "
+              "Which driver each tone came from is for your ears." % (WOOFER_HZ, TWEETER_HZ, vol), data)
 
 
 def chirps(r, quiet):
@@ -431,39 +550,29 @@ def chirps(r, quiet):
     if not os.access(CHIME, os.X_OK):
         r.add("amp.chirp", "Audio", name, "skip", "this build has no player for it (%s)" % CHIME)
         return
-    st = wait_for(lambda: (lambda s: s if s and s.get("initialized") else None)(amp_status()), 60, 2.0)
+    st = speaker_ready()
     if not st:
-        r.add("amp.chirp", "Audio", name, "fail", "the speaker service did not come back after the driver check")
+        r.add("amp.chirp", "Audio", name, "fail", "the speaker service is not up")
         return
-    try:
-        vol = max(10, min(70, int(conf().get("SWEEP_VOLUME", "50"))))
-    except ValueError:
-        vol = 50
-    rc, was = sh("homepod-audio volume", 8)
-    m = re.search(r"\b(\d{1,3})\b", was if rc == 0 else "")
-    sh("homepod-audio mute off", 8)
-    sh("homepod-audio volume %d" % vol, 8)
+    set_solo(0)                                   # the whole speaker, whatever ran before
     before = st.get("mcu_event")
     played, problems = [], []
-    try:
+    with BenchVolume() as vol:
         for key, label, f0, f1, secs in SWEEPS:
             path = os.path.join(TMP, "selftest-sweep-%s.wav" % key)
             try:
                 make_sweep(path, f0, f1, secs)
-                rc, out = sh([CHIME, path], int(secs + 20))
+                err = play(path, secs)
             finally:
                 try:
                     os.unlink(path)
                 except OSError:
                     pass
-            if rc == 0:
-                played.append(label)
+            if err:
+                problems.append("%s: %s" % (label, err))
             else:
-                problems.append("%s: the player said %s" % (label, (out or "exit %s" % rc)[:120]))
+                played.append(label)
             time.sleep(0.5 * WAIT)
-    finally:
-        if m and 0 <= int(m.group(1)) <= 100:
-            sh("homepod-audio volume %s" % m.group(1), 8)
     s2 = amp_status() or {}
     if s2.get("mcu_event") and s2.get("mcu_event") != before:
         problems.append("controller event during the sweeps: %s" % s2["mcu_event"])
@@ -476,27 +585,38 @@ def chirps(r, quiet):
 
 
 def check_mics(r):
-    """The two microphone converters (bus 1, 0x35 and 0x3b: read one byte from each), and a
-    recording when this build can make one. It cannot yet: Nicotine has no capture path."""
+    """The two microphone converters (CX21810, bus 1, 0x35 and 0x3b: read one byte from each), and
+    a recording when this build can make one. It cannot yet: Nicotine has no capture path.
+    Both converters answered on every pod tried (three, 2026-12-16), so a silent one is a fault:
+    the converter itself, its supply, or the cable to the microphone board. An answer says the
+    chip is alive and on the bus, and nothing about the microphones behind it."""
     dev = E("SELFTEST_I2C1", "/dev/i2c-1")
     if not os.path.exists(dev):
         r.add("mic.converters", "Microphones", "Microphone converters answer", "skip", "no %s on this build" % dev)
     else:
         import fcntl
-        got = {}
+        got, revs = {}, {}
         for addr in (0x35, 0x3b):
             try:
                 fd = os.open(dev, os.O_RDWR)
                 try:
                     fcntl.ioctl(fd, 0x0706, addr)           # I2C_SLAVE_FORCE: address one known chip
                     got["0x%02x" % addr] = "answers (0x%02x)" % os.read(fd, 1)[0]
+                    try:    # the chip's revision, register 0xFC: the first thing Apple's own diagnostics
+                            # driver reads. Extra information only: it never changes pass or fail.
+                        os.write(fd, b"\xfc")
+                        revs["0x%02x" % addr] = "0x%02x" % os.read(fd, 1)[0]
+                    except OSError as e:
+                        revs["0x%02x" % addr] = "not read (%s)" % (e.strerror or e)
                 finally:
                     os.close(fd)
             except OSError as e:
                 got["0x%02x" % addr] = "no answer (%s)" % (e.strerror or e)
         ok = all(v.startswith("answers") for v in got.values())
-        r.add("mic.converters", "Microphones", "Microphone converters answer", "pass" if ok else "warn",
-              "both answer on the bus" if ok else "one or both did not answer: " + ", ".join("%s %s" % kv for kv in sorted(got.items())), got)
+        r.add("mic.converters", "Microphones", "Microphone converters answer", "pass" if ok else "fail",
+              ("both answer on the bus; revision register reads %s" % ", ".join(revs[k] for k in sorted(revs))) if ok
+              else "one or both did not answer: " + ", ".join("%s %s" % kv for kv in sorted(got.items())),
+              {"answer": got, "revision_0xfc": revs})
     cap = E("SELFTEST_MIC_CAPTURE", "/usr/sbin/homepod-mic-capture")
     if os.access(cap, os.X_OK):
         rc, out = sh([cap, "--selftest"], 60)
@@ -533,7 +653,7 @@ def check_storage(r):
     for b in sorted(set(glob.glob(os.path.join(SYS, "class/block/asp*")) + glob.glob(os.path.join(SYS, "block/asp*")))):
         sectors = text(os.path.join(b, "size"), 32)
         disks[os.path.basename(b)] = round(int(sectors) * 512 / 1e9, 2) if sectors.isdigit() else None
-    for d in sorted(glob.glob(E("SELFTEST_DEV", "/dev") + "/asp*")):       # a node with no sysfs entry still counts
+    for d in sorted(glob.glob(DEV + "/asp*")):       # a node with no sysfs entry still counts
         disks.setdefault(os.path.basename(d), None)
     if disks:
         r.add("flash.device", "Storage", "Flash answers", "pass",
@@ -550,6 +670,8 @@ def check_storage(r):
 def run(quiet=False):
     started = time.time()
     set_state("running", "starting")
+    # a stop from outside still runs the "finally" blocks (volume back, solo off)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     cmdline = text(os.path.join(PROC, "cmdline"), 2000).split()
     quiet = quiet or "homepod.selftest.quiet" in cmdline
     r = Report()
@@ -557,7 +679,7 @@ def run(quiet=False):
              lambda: check_wifi(r, cmdline), lambda: check_bluetooth(r, cmdline),
              lambda: check_sensors(r), lambda: check_mics(r),
              lambda: check_panel(r, cmdline), lambda: check_storage(r),
-             lambda: check_amp(r, cmdline) and (sweep(r, quiet, cmdline), chirps(r, quiet))]
+             lambda: check_amp(r, cmdline) and (drivers(r, quiet), chirps(r, quiet))]
     for i, step in enumerate(steps):
         try:
             step()

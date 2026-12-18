@@ -116,6 +116,36 @@ final class LogParserTests: XCTestCase {
         XCTAssertLessThan(p.overallProgress, 0.7)
     }
 
+    func testTheParserKnowsWhenARestoreIsOver() {
+        func over(_ lines: [String]) -> (RestoreLogParser.Ending?, Bool, Int) {
+            var p = RestoreLogParser()
+            lines.forEach { p.consume($0) }
+            return (p.ending, p.saidLastWord, p.workLines)
+        }
+        XCTAssertNil(over(["Device is now in restore mode", "Restoring image (13)", "[==== ] 40.0%", "No data to read (timeout)"]).0)
+        XCTAssertEqual(over(["Restoring image (13)", "[==== ] 40.0%"]).2, 2, "a step and a progress bar are work")
+        XCTAssertEqual(over(["Got status message", "Status: Restore Finished"]).0, .finished)
+        XCTAssertFalse(over(["Status: Restore Finished"]).1)
+        XCTAssertTrue(over(["Status: Restore Finished", "DONE"]).1)
+        for line in ["Status: Verification Error", "Status: Disk Failure", "Status: Fail", "Status: Failed to mount filesystems.",
+                     "Status: Failed to load SEP Firmware.", "Status: Failed to recover FDR data.", "Unhandled status message (9)",
+                     "ERROR: Unable to successfully restore device", "ERROR: Could not read data (-2). Aborting."] {
+            XCTAssertEqual(over([line]).0, .failed, line)
+            XCTAssertFalse(over([line]).1, line)
+        }
+        XCTAssertEqual(over(["Unhandled status message (9)"]).2, 0, "that line is not a restore step")
+        XCTAssertTrue(over(["ERROR: Unable to restore device"]).1)
+        XCTAssertTrue(over(["RESTORE FAILED"]).1)
+        // Not endings: errors the restore survives, and Apple's signing answer, which has its own "Status".
+        XCTAssertNil(over(["ERROR: Unable to send iBEC", "[TSSR] Status: 94 (This device isn't eligible for the requested build.)",
+                           "Checkpoint FAILURE id  0x609 result=1  x", "ampctl failure"]).0)
+        // The first ending stands: a "DONE" after a failure does not turn it into a success.
+        var p = RestoreLogParser()
+        ["Status: Fail", "DONE"].forEach { p.consume($0) }
+        XCTAssertEqual(p.ending, .failed)
+        XCTAssertEqual(p.endingLine, "Status: Fail")
+    }
+
     func testDiagnoses() {
         func diagnose(_ lines: [String]) -> String? {
             var p = RestoreLogParser()

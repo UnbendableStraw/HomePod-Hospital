@@ -86,14 +86,38 @@ public final class SSHRamdiskBuilder: @unchecked Sendable {
         return ToolLocator.locate(.img4tool)?.url
     }
 
-    /// Overlay location the script expects (dropbear, host keys, launchd plist).
-    public static var overlayDirectory: URL {
-        if let res = Bundle.main.resourceURL {
-            let bundled = res.appendingPathComponent("ssh-ramdisk-overlay", isDirectory: true)
-            if FileManager.default.fileExists(atPath: bundled.path) { return bundled }
-        }
-        return AppPaths.support.appendingPathComponent("ssh-ramdisk-overlay", isDirectory: true)
+    /// The overlay inside the app, if it carries one.
+    static var bundledOverlay: URL? {
+        guard let res = Bundle.main.resourceURL else { return nil }
+        let bundled = res.appendingPathComponent("ssh-ramdisk-overlay", isDirectory: true)
+        return FileManager.default.fileExists(atPath: bundled.path) ? bundled : nil
     }
+
+    /// The overlay the user keeps in Application Support.
+    static var supportOverlay: URL { AppPaths.support.appendingPathComponent("ssh-ramdisk-overlay", isDirectory: true) }
+
+    /// An overlay a ramdisk can be built from has the SSH server in it.
+    static func isComplete(overlay: URL) -> Bool {
+        FileManager.default.fileExists(atPath: overlay.appendingPathComponent("usr/local/bin/dropbear").path)
+    }
+
+    /// Which overlay to build the ramdisk from. A complete one wins: the app's own first, then
+    /// the one in Application Support. The app's own is often scripts only (a build from the
+    /// public repository, and every notarized build: the pod-side programs are other people's
+    /// and are not Mac code, so they cannot be signed and shipped inside a notarized app), and
+    /// that must not hide a complete overlay the user has put in Application Support.
+    static func chooseOverlay(bundled: URL?, support: URL) -> URL {
+        if let bundled, isComplete(overlay: bundled) { return bundled }
+        if isComplete(overlay: support) { return support }
+        return bundled ?? support
+    }
+
+    /// Overlay location the script expects (dropbear, host keys, launchd plist).
+    public static var overlayDirectory: URL { chooseOverlay(bundled: bundledOverlay, support: supportOverlay) }
+
+    /// Where the `hpdiag-*` scripts are read from: the app's own copy when it has one (it is
+    /// always the current one), else the overlay in Application Support.
+    public static var overlayScriptsDirectory: URL { bundledOverlay ?? supportOverlay }
 
     public func cancel() {
         cancelled = true

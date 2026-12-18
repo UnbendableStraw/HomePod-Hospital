@@ -172,6 +172,11 @@ final class AppModel: ObservableObject {
     @Published var nicotineAutoRestore: Bool {
         didSet { UserDefaults.standard.set(nicotineAutoRestore, forKey: "nicotineAutoRestore") }
     }
+    /// Start sharing this Mac's network by itself when a pod comes up on the USB cable
+    /// (AppModelBridge.swift). Off unless switched on: it brings up an administrator prompt.
+    @Published var nicotineBridgeAutoStart: Bool {
+        didSet { UserDefaults.standard.set(nicotineBridgeAutoStart, forKey: "nicotineBridgeAutoStart") }
+    }
     /// Bumped to make RootView switch to the Nicotine page.
     @Published var nicotineRevealToken = 0
     var nicotineTask: Task<Void, Never>?
@@ -202,6 +207,7 @@ final class AppModel: ObservableObject {
         nicotineFolderPath = UserDefaults.standard.string(forKey: "nicotineFolder")
             ?? NicotineLayout.discover()?.root.path ?? ""
         nicotineAutoRestore = UserDefaults.standard.object(forKey: "nicotineAutoRestore") as? Bool ?? true
+        nicotineBridgeAutoStart = UserDefaults.standard.bool(forKey: "nicotineBridgeAutoStart")
         if let raw = UserDefaults.standard.string(forKey: "syscfgBootMode"),
            let m = SysCfgBootMode(rawValue: raw) {
             syscfgBootMode = m
@@ -224,6 +230,9 @@ final class AppModel: ObservableObject {
         Task { await refreshManifest() }
         Task { await loadSigningStatus() }
         Task { await refreshTicketBank() }
+        watchForPodNetwork()
+        // idevicerestore processes a crashed or force-quit earlier run left behind (LeftoverTools)
+        Task.detached { await LeftoverTools.sweep() }
     }
 
     // MARK: - Derived
