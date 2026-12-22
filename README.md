@@ -31,6 +31,11 @@ Only the 1st-generation HomePod is supported. HomePod mini and HomePod (2nd gene
 
 ## Get started
 
+Download a pre-built release for your Mac here; https://github.com/UnbendableStraw/HomePod-Hospital/releases
+
+Intel / Windows coming soon!
+
+Or, build it yourself;
 ```bash
 git clone https://github.com/UnbendableStraw/HomePod-Hospital.git
 cd HomePod-Hospital
