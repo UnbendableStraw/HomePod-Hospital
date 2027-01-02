@@ -10,6 +10,8 @@ builds of other projects. What was written for Nicotine, or changed, is here or 
 | `/usr/libexec/apacdec` (runs Apple's Atmos decoder) | `apacdec/` here |
 | `/usr/bin/shairport-sync` (AirPlay receiver) | shairport-sync 5.6.3 with `shairport-sync-5.6.3-nicotine.patch` here |
 | `homepod-*` in `/usr/sbin`, the web UI in `/www` | scripts, readable in the skeleton |
+| `/www/index.html` | `webui/` here, put together by `webui/build.sh` |
+| `/opt/audio/room/micread` (microphone recorder) | `room/micread.c` here |
 
 All are static aarch64 binaries, built on Linux with `aarch64-linux-gnu-gcc` 13:
 

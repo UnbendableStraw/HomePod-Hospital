@@ -157,6 +157,38 @@ Contributed by Stefan (pull request #2). All of it is off or unchanged until you
   work as before: that tweeter alone among the seven for 2 seconds, the woofer still playing.
 - The web UI and comments use American spelling (equalizer, color, center).
 
+## New web page and room correction
+
+Contributed by Stefan.
+
+**The page** (`/www/index.html`) is new: Playing, Sound, Lights, Room and Settings, light and dark,
+for a computer and a phone. It talks to the same CGI scripts as before and hides what a build does
+not have. The old page is still there as `/classic.html` (Settings, Open the old page).
+
+- `/www/quiet/` has the HomePod pictures, rendered from Nic's HomePod model. The page draws the
+  light on them itself.
+- `/www/cgi-bin/glowlive.cgi` streams the sound meter and the LED frames while the page is open.
+  For that `glowd.py` leaves a copy of each frame in `/run/homepod`.
+- The page is one file, put together from `src/webui/` by `src/webui/build.sh`.
+
+**Room correction** (`/opt/audio/room`, `/www/cgi-bin/roomfix.cgi`): the HomePod beeps three times,
+plays three sweeps and listens with its own microphones. It then turns down the bass the room
+boosts, and finds out if a wall is close and on which side. Nothing changes until you press
+Measure room.
+
+- It is its own filter layer in `hpfeed` (`rc` keys in `dsp.conf`), so the equalizer stays yours.
+- "Aim away from the wall" keeps the left and right sound out of it. Off at first.
+- **Re-measure when moved** (`moved.py`): once a room was measured, the accelerometer notices when
+  the HomePod is moved. Moved means tilted by about 15 degrees for a second in total, so shaking
+  the desk or loud bass does not count. It pauses the music, waits until the HomePod stands still,
+  and checks with one sweep. Blue lights: the room sounds the same. Otherwise it measures again.
+  Then the music plays on. A switch in the page turns it off.
+- The result is kept as `ROOMFIX` in `/etc/homepod-audio.conf`.
+- The microphones are read straight from the audio hardware (MCA2) with `micread`, source in
+  `src/room/`.
+- The tweeters turned out to be numbered counterclockwise. The side beams are mirrored in
+  `hpdsp2.h` to match, so left comes out on the left.
+
 ## Surround and Dolby Atmos (build 113)
 
 - The AirPlay receiver (shairport-sync 5.6.3 with `src/shairport-sync-5.6.3-nicotine.patch`) asks
